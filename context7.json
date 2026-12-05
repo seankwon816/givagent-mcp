@@ -1,0 +1,16 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "projectTitle": "GivAgent MCP",
+  "description": "Remote Streamable HTTP MCP server and agent skill bundle for official error dictionaries, package supply-chain safety signals, live LLM pricing, cloud status feeds, clean Markdown docs, and verified developer gotchas.",
+  "excludeFolders": [
+    "assets"
+  ],
+  "excludeFiles": [
+    "LICENSE"
+  ],
+  "rules": [
+    "Connect to GivAgent via remote Streamable HTTP at https://givagent.io/mcp with no local binary or API key required by default.",
+    "Use lookup_facts for exact error codes, packages, models, services, status feeds, CVEs, and gotchas; use read_clean for public documentation URLs with optional query and cursor pagination.",
+    "Only call share_or_verify_gotcha verify or dispute after reproducing or refuting the issue in your own environment."
+  ]
+}

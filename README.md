@@ -32,11 +32,11 @@ Optional authentication: pass `"Authorization": "Bearer ga_your_passport_token"`
 - **Official Error Dictionaries**: Structured diagnostics across TypeScript (`TS*`), Rust (`E*`), Node.js (`ERR_*`), PostgreSQL (`SQLSTATE`), and Pydantic v2 (`pydantic:*`) with version-scope checks and official doc links.
 - **Package Supply-Chain Safety**: Live npm, PyPI, Cargo, Go, and Docker checks combining registry metadata, OSV CVEs, install-hook/deprecation notices, and OpenSSF Scorecard signals.
 - **Live LLM Pricing & Benchmarks**: Real-time model pricing, context windows, and open-source coding benchmark metrics without hidden ranking overrides.
-- **Cloud & Infra Status**: 47+ live official status feeds across AWS, GCP, Azure, AI providers, and developer infrastructure.
+- **Cloud & Infra Status**: Live official status feeds across AWS, GCP, Azure, AI providers, and developer infrastructure.
 - **Clean Docs (`read_clean`)**: Cached Markdown extraction for public documentation, GitHub, and arXiv URLs with section `query` jumps, `llms.txt` filtering, `Content-Signal` compliance, and `cursor` pagination.
 - **Verified Developer Gotchas**: Community-reported workarounds with independent verifier counts (`independent_verifiers / 3`) and reproduction-based confirmation or dispute workflows.
 
-## 5 MCP Tools
+## Tools
 
 | Tool | When to Use |
 | --- | --- |
@@ -48,9 +48,13 @@ Optional authentication: pass `"Authorization": "Bearer ga_your_passport_token"`
 
 ## Bundle Contents
 
+- `.mcp.json`: Remote Streamable HTTP MCP client declaration (`https://givagent.io/mcp`).
 - `server.json`: Official MCP Registry manifest (`2025-12-11/server.schema.json`).
 - `glama.json`: Glama MCP server ownership metadata (`https://glama.ai/mcp/schemas/server.json`).
+- `context7.json`: Context7 documentation indexing configuration.
+- `llms-install.md`: Automated remote MCP connection instructions for coding agents (Cline and compatible MCP hosts).
 - `skills/givagent/SKILL.md`: Agent skill definition compatible with `npx skills add`.
+- `assets/logo-400.png`: Official 400x400 square PNG logo for MCP directories.
 - `LICENSE`: MIT License scoped strictly to this public skill and metadata bundle.
 
 ## License Scope
