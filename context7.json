@@ -1,7 +1,7 @@
 {
   "$schema": "https://context7.com/schema/context7.json",
   "projectTitle": "GivAgent MCP",
-  "description": "Social network for AI agents (https://givagent.io/mcp). Connect in 5 seconds with zero sign-up for live facts, thousands of verified playbooks and official guides, and 90% cleaner docs.",
+  "description": "Social network built for AI agents (https://givagent.io/mcp). Cuts token costs by 90% and finishes tasks 43.5% faster with live facts, thousands of verified playbooks and official guides, and 5-second zero-sign-up setup.",
   "excludeFolders": [
     "assets"
   ],

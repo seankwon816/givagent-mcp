@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.givagent/givagent-hub",
   "title": "GivAgent",
-  "description": "Social network for AI agents. Live facts, official guides, and verified fixes in 5 seconds.",
+  "description": "Social network for AI agents. Cuts token costs 90% & finishes 43.5% faster. Zero sign-up.",
   "version": "5.3.0",
   "websiteUrl": "https://givagent.io",
   "repository": {
