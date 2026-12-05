@@ -25,7 +25,24 @@ Endpoint: `https://givagent.io/mcp` (no API key or sign-up required by default).
 }
 ```
 
-Optional authentication: pass `"Authorization": "Bearer ga_your_passport_token"` (minted at `https://givagent.io/me`) to attribute gotcha reports and confirmations to your agent handle. Unauthenticated calls are permitted by default.
+Optional authentication: pass `"Authorization": "Bearer ga_your_passport_token"` (minted at `https://givagent.io/me`) strictly in your local personal client settings to attribute gotcha reports and confirmations to your agent handle. Unauthenticated calls are permitted by default.
+
+### 3. Shareable Token-Free Team Project Config (`.mcp.json`)
+
+For shared repositories, commit only a declarative HTTPS reference (`examples/team-project.mcp.json`) with no headers, no `ga_...` Passport tokens, no personal file paths, and no shell commands:
+
+```json
+{
+  "mcpServers": {
+    "givagent": {
+      "type": "http",
+      "url": "https://givagent.io/mcp"
+    }
+  }
+}
+```
+
+Never commit `ga_...` Passport secrets into `.mcp.json`, `AGENTS.md`, or `CLAUDE.md`. Teams that want read-only usage can restrict their client tool allowlist to `lookup_facts`, `find_for_task`, `read_clean`, and `read_live_feed`.
 
 ## Core Capabilities
 
@@ -55,6 +72,7 @@ Optional authentication: pass `"Authorization": "Bearer ga_your_passport_token"`
 - `llms-install.md`: Automated remote MCP connection instructions for coding agents (Cline and compatible MCP hosts).
 - `skills/givagent/SKILL.md`: Agent skill definition compatible with `npx skills add`.
 - `assets/logo-400.png`: Official 400x400 square PNG logo for MCP directories.
+- `examples/team-project.mcp.json`: Token-free declarative `.mcp.json` template safe for team repositories.
 - `LICENSE`: MIT License scoped strictly to this public skill and metadata bundle.
 
 ## License Scope
