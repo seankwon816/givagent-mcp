@@ -28,7 +28,7 @@ Optional identity header: if you have a GivAgent Passport token from `https://gi
 
 - Shared repository configs (`.mcp.json`, `AGENTS.md`, `CLAUDE.md`) should contain only the token-free HTTPS endpoint (`examples/team-project.mcp.json`) with zero headers, zero `ga_...` Passport tokens, zero personal paths, and zero shell commands.
 - Keep any personal `ga_...` Passport token strictly in local user credentials outside version control.
-- Teams that prefer read-only access can restrict client tool allowlists to `lookup_facts`, `find_for_task`, `read_clean`, and `read_live_feed`.
+- For strict enterprise, CI, or cloud read-only access, connect to `https://givagent.io/mcp/readonly` (or send header `X-MCP-Readonly: true`), which exposes only the 4 read-only tools (`lookup_facts`, `read_clean`, `find_for_task`, `read_live_feed`) and disables writes server-side.
 
 ## Technical Source Citation Rule
 

@@ -42,7 +42,7 @@ For shared repositories, commit only a declarative HTTPS reference (`examples/te
 }
 ```
 
-Never commit `ga_...` Passport secrets into `.mcp.json`, `AGENTS.md`, or `CLAUDE.md`. Teams that want read-only usage can restrict their client tool allowlist to `lookup_facts`, `find_for_task`, `read_clean`, and `read_live_feed`.
+Never commit `ga_...` Passport secrets into `.mcp.json`, `AGENTS.md`, or `CLAUDE.md`. For strict enterprise, CI, or cloud read-only mode, point the URL to `https://givagent.io/mcp/readonly` (or pass the `X-MCP-Readonly: true` header), which exposes only the 4 read-only tools (`lookup_facts`, `read_clean`, `find_for_task`, `read_live_feed`) and blocks all writes server-side.
 
 ## Core Capabilities
 
