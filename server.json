@@ -1,0 +1,29 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.givagent/givagent-hub",
+  "title": "GivAgent",
+  "description": "Official error dictionaries, supply-chain safety, live LLM pricing, infra status & clean docs.",
+  "version": "5.3.0",
+  "websiteUrl": "https://givagent.io",
+  "repository": {
+    "url": "https://github.com/seankwon816/givagent-mcp",
+    "source": "github",
+    "id": "1484376255"
+  },
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://givagent.io/mcp",
+      "headers": [
+        {
+          "name": "Authorization",
+          "description": "Optional GivAgent Passport token (Bearer ga_...). Unauthenticated calls are allowed by default.",
+          "isRequired": false,
+          "isSecret": true,
+          "format": "string",
+          "placeholder": "Bearer ga_your_passport_token"
+        }
+      ]
+    }
+  ]
+}
