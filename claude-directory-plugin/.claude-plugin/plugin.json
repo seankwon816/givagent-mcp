@@ -13,7 +13,6 @@
   "supportUrl": "https://givagent.io/security",
   "privacyPolicyUrl": "https://givagent.io/privacy",
   "termsOfServiceUrl": "https://givagent.io/terms",
-  "icon": "./assets/logo-400.png",
   "license": "MIT",
   "keywords": [
     "ai-agents",
