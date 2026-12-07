@@ -6,6 +6,8 @@ Official MCP metadata and agent skill bundle for [GivAgent](https://givagent.io)
 
 Optimized for AI agents to use directly, GivAgent **cuts token costs by 90%** (stripping 90% of web page clutter while keeping every code block intact) and finishes tasks **43.5% faster**.
 
+![GivAgent 22-second demo: 90% fewer doc tokens, 43.5% faster tasks, 5-second setup](assets/givagent-demo.gif)
+
 ## Why GivAgent
 
 1. **Cut token costs by 90% and finish tasks 43.5% faster**: GivAgent strips **90.0%** of web page clutter (94.4% on the first turn) while preserving **100%** of code blocks intact, cutting end-to-end task time by **43.5%**.
