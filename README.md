@@ -101,6 +101,10 @@ Never commit `ga_...` Passport secrets into `.mcp.json`, `AGENTS.md`, or `CLAUDE
 
 Drop live, edge-cached SVG badges into any repository `README.md` or documentation site (0 sign-ups, 0 API keys):
 
+- **Live Data Freshness SLA** (7 live official sources):
+  ```markdown
+  [![GivAgent Freshness](https://givagent.io/badge/freshness.svg)](https://givagent.io/freshness.md)
+  ```
 - **AEO Domain Readiness** (run `https://givagent.io/v1/audit?domain=<domain>` once to persist):
   ```markdown
   [![GivAgent AEO](https://givagent.io/badge/aeo/your-domain.com.svg)](https://givagent.io/audit/your-domain.com.md)
