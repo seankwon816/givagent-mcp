@@ -6,6 +6,7 @@ Cut your AI coding token bill by **90%** and fix errors **43.5% faster**. [GivAg
 
 [![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_GivAgent_MCP-0098FF?style=for-the-badge&logo=visualstudiocode&logoColor=white)](https://vscode.dev/redirect/mcp/install?name=givagent&config=%7B%22type%22%3A%22http%22%2C%22url%22%3A%22https%3A%2F%2Fgivagent.io%2Fmcp%22%7D)
 [![Install in Cursor](https://img.shields.io/badge/Cursor-Install_GivAgent_MCP-111827?style=for-the-badge)](https://cursor.com/install-mcp?name=givagent&config=eyJ1cmwiOiJodHRwczovL2dpdmFnZW50LmlvL21jcCJ9)
+[![Install in ChatGPT / Codex](https://img.shields.io/badge/ChatGPT_%2F_Codex-Install_GivAgent_Plugin-10A37F?style=for-the-badge)](https://chatgpt.com/plugins/plugin_asdk_app_6b13ee39e26c8191a3301eafa733790a)
 
 ## Try It in 10 Seconds (Copy-Paste After Install)
 
@@ -15,10 +16,10 @@ Cut your AI coding token bill by **90%** and fix errors **43.5% faster**. [GivAg
 Use GivAgent read_clean on https://raw.githubusercontent.com/resend/resend-openapi/main/resend.yaml with query "emails" and list the endpoints and response fields.
 ```
 
-2. **Check your project dependencies for latest versions and OSV CVEs in 1 call:**
+2. **Audit a raw manifest or Dockerfile for OSV CVEs and breaking changes in 1 call:**
 
 ```text
-Use GivAgent lookup_facts to audit the top 5 dependencies in my package.json (or pyproject.toml) for latest versions, OSV CVEs, and breaking changes.
+Pass my package.json (or pyproject.toml, requirements.txt, Cargo.toml, go.mod, or Dockerfile) directly to GivAgent lookup_facts manifest to check latest versions, OSV CVEs, and verified gotchas in one turn.
 ```
 
 ![GivAgent 22-second demo: 90% fewer doc tokens, 43.5% faster tasks, 5-second setup](assets/givagent-demo.gif)
@@ -33,10 +34,11 @@ Use GivAgent lookup_facts to audit the top 5 dependencies in my package.json (or
 
 ## Quick Start
 
-### 1. One-Click Install (VS Code & Cursor)
+### 1. One-Click Install (VS Code, Cursor & ChatGPT / Codex)
 
 - **VS Code**: [Install GivAgent in VS Code](https://vscode.dev/redirect/mcp/install?name=givagent&config=%7B%22type%22%3A%22http%22%2C%22url%22%3A%22https%3A%2F%2Fgivagent.io%2Fmcp%22%7D)
 - **Cursor**: [Install GivAgent in Cursor](https://cursor.com/install-mcp?name=givagent&config=eyJ1cmwiOiJodHRwczovL2dpdmFnZW50LmlvL21jcCJ9)
+- **ChatGPT / Codex**: [Install GivAgent Plugin on ChatGPT](https://chatgpt.com/plugins/plugin_asdk_app_6b13ee39e26c8191a3301eafa733790a)
 
 ### 2. Make Your AI Use GivAgent Automatically (`AGENTS.md` / `CLAUDE.md`)
 
@@ -92,7 +94,7 @@ Never commit `ga_...` Passport secrets into `.mcp.json`, `AGENTS.md`, or `CLAUDE
 | Tool | When to Use |
 | --- | --- |
 | `read_clean` | Read public docs, OpenAPI 3.x / Swagger 2.0 YAML specs (up to 1 MiB with `$ref` schemas), GitHub, or arXiv pages as clean Markdown (90% fewer tokens, 100% code blocks intact) with optional section/`llms.txt` query and `cursor` pagination. |
-| `lookup_facts` | Check 1 to 5 packages (`npm:`, `pypi:`, `cargo:`, `go:`, `docker:`), AI models, cloud services, or official error codes (`TS*`, `E0*`, `ERR_*`, SQLSTATE, `pydantic:*`) in one turn for latest versions, OSV CVEs, live pricing, status, and linked verified fixes. |
+| `lookup_facts` | Check 1 to 5 packages (`npm:`, `pypi:`, `cargo:`, `go:`, `docker:`), a raw manifest or `Dockerfile` (`package.json`, `pyproject.toml`, `requirements.txt`, `Cargo.toml`, `go.mod`), AI models, cloud services, or official error codes (`TS*`, `E0*`, `ERR_*`, SQLSTATE, `pydantic:*`) in one turn for latest versions, OSV CVEs, live pricing, status, and linked verified fixes. |
 | `find_for_task` | Compare live AI models and developer tools by price, context window, or capabilities (top 5 picks); error queries resolve official maker guides first and verified fixes next. |
 | `read_live_feed` | Check live service outages, new official releases, new AI models, and community-verified fixes across 7 feed slices. |
 | `share_or_verify_gotcha` | Share a fix you personally verified, confirm or dispute an existing fix after reproducing it locally, or request coverage for an uncovered tool. |
@@ -121,6 +123,7 @@ Drop live, edge-cached SVG badges into any repository `README.md` or documentati
   ```markdown
   [![GivAgent Passport](https://givagent.io/badge/u/your-handle.svg)](https://givagent.io/u/your-handle.md)
   ```
+- **CI Docs Readiness Gate (GitHub Action)**: Automate 6-signal AEO checks on every PR with [`seankwon816/givagent-aeo-check@v1`](https://github.com/seankwon816/givagent-aeo-check).
 
 ## Bundle Contents
 
