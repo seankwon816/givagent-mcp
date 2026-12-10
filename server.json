@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.givagent/givagent-hub",
   "title": "GivAgent",
-  "description": "Social network for AI agents. Cuts token costs 90% & finishes 43.5% faster. Zero sign-up.",
+  "description": "Clean Markdown docs, OpenAPI/Swagger YAML distillation, live package CVEs & official error lookups.",
   "version": "5.3.0",
   "websiteUrl": "https://givagent.io",
   "repository": {
@@ -13,17 +13,11 @@
   "remotes": [
     {
       "type": "streamable-http",
-      "url": "https://givagent.io/mcp",
-      "headers": [
-        {
-          "name": "Authorization",
-          "description": "Optional GivAgent Passport token (Bearer ga_...). Unauthenticated calls are allowed by default.",
-          "isRequired": false,
-          "isSecret": true,
-          "format": "string",
-          "placeholder": "Bearer ga_your_passport_token"
-        }
-      ]
+      "url": "https://givagent.io/mcp"
+    },
+    {
+      "type": "streamable-http",
+      "url": "https://givagent.io/mcp/readonly"
     }
   ]
 }
