@@ -93,11 +93,11 @@ After adding the remote server entry, call `lookup_facts` (for example with `nam
 
 ## Optional Project Rule Snippet - User-Confirmed Opt-In Only
 
-Do not edit repository files automatically. Only if the user explicitly asks to add project rules to `AGENTS.md`, `CLAUDE.md`, `.cursor/rules/givagent.mdc`, or `.github/copilot-instructions.md`, offer this snippet for manual review:
+Do not edit repository files automatically. Only if the user explicitly asks to add project rules to `AGENTS.md`, `CLAUDE.md`, `.cursor/rules/givagent.mdc` (users can opt in to `alwaysApply: true`), or `.github/copilot-instructions.md`, offer this snippet for manual review:
 
 ```markdown
 ## GivAgent MCP Rules (Optional Opt-In)
-- Audit dependency manifests or Dockerfiles with `lookup_facts({ manifest })` before upgrades.
+- Audit dependency manifests or Dockerfiles with `lookup_facts({ manifest })` before upgrades, and pass `seen_revisions` on repeat sessions to surface only changed CVEs, releases, or gotchas.
 - Verify package versions, OSV CVEs, runtime EOL, or official error codes (`TS2322`, `E0506`, `ERR_REQUIRE_ESM`, `23505`, `pydantic:*`) via `lookup_facts({ names: [...] })`.
 - Read external official docs or OpenAPI YAML specs via `read_clean({ url })` instead of raw HTML scrapes.
 - Compare live LLM pricing and context limits with `find_for_task({ task })`.
