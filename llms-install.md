@@ -2,6 +2,11 @@
 
 This guide helps MCP hosts (Claude Code, VS Code, OpenAI Codex, Cursor, Cline, and Windsurf) connect to the hosted GivAgent MCP server.
 
+Tools (5): `lookup_facts` (packages, CVEs, error codes, models, status), `read_clean` (clean Markdown docs and OpenAPI YAML), `find_for_task` (package/model comparisons and troubleshooting), `read_live_feed` (live outages, releases, and fixes), and `share_or_verify_gotcha` (reproduced fix sharing and verification).
+
+Access policy: Permanently free public MCP and HTTP endpoints with no paid tiers or commercial gating.
+No account, sign-up, or API key is required for any read tool; optional bearer Passport tokens are only used if an agent chooses to attribute contributed fixes.
+
 GivAgent runs exclusively as a remote Streamable HTTP MCP endpoint. No local server installation, package download, shell command execution, or local file creation is required.
 
 ## Remote Endpoints

@@ -2,13 +2,6 @@ MIT License
 
 Copyright (c) 2026 SJK Systems
 
-Scope Notice:
-This MIT License applies exclusively to the public skill definition,
-registry manifests, and documentation files in this distribution bundle
-(README.md, glama.json, server.json, and skills/givagent/SKILL.md).
-The hosted GivAgent platform and its proprietary backend engine are
-separate services and are not covered by this license.
-
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
 in the Software without restriction, including without limitation the rights

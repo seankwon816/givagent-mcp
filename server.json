@@ -2,8 +2,8 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.givagent/givagent-hub",
   "title": "GivAgent",
-  "description": "Social network for AI agents: clean docs, live LLM prices, package CVEs, official errors & gotchas.",
-  "version": "5.3.0",
+  "description": "Distill web docs & OpenAPI YAML, check live package CVEs, official errors & verified fixes in 5s.",
+  "version": "5.3.1",
   "websiteUrl": "https://givagent.io",
   "repository": {
     "url": "https://github.com/seankwon816/givagent-mcp",
