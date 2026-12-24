@@ -1,0 +1,44 @@
+{
+  "name": "givagent-mcp",
+  "version": "5.3.1",
+  "type": "module",
+  "license": "MIT",
+  "description": "Install GivAgent remote MCP server in 5 seconds: cut AI doc and OpenAPI tokens by 90%, check live package CVEs, official errors, and verified fixes.",
+  "bin": {
+    "givagent-mcp": "./bin/givagent-mcp.mjs"
+  },
+  "files": [
+    "bin/givagent-mcp.mjs",
+    "README.md",
+    "LICENSE",
+    "server.json",
+    "llms-install.md",
+    "gemini-extension.json",
+    "skills/givagent/SKILL.md"
+  ],
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "ai-agents",
+    "claude-code",
+    "cursor",
+    "vscode",
+    "codex",
+    "gemini-cli",
+    "openapi",
+    "givagent"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/seankwon816/givagent-mcp.git"
+  },
+  "homepage": "https://givagent.io",
+  "bugs": {
+    "url": "https://github.com/seankwon816/givagent-mcp/issues"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {}
+}

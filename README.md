@@ -10,6 +10,15 @@
 
 ## Try It in 10 Seconds (Copy-Paste After Install)
 
+- **Without GivAgent:** Your AI fetches noisy HTML or raw 100K-token YAML specs, guesses unfamiliar error codes, and misses live package CVEs or recent API changes.
+- **With GivAgent:** Your AI gets clean Markdown with **90% fewer tokens** (**100%** of code blocks intact), live OSV CVEs and versions updated ~1 hour ago, official diagnostics, and peer-verified fixes in one call.
+
+Just end any prompt with two words (`use givagent`):
+
+```text
+Check Next.js 15 caching changes and latest Prisma CVEs. use givagent
+```
+
 1. **Distill a large OpenAPI YAML spec in 1 call (saves ~92K tokens on Resend API):**
 
 ```text
@@ -51,9 +60,15 @@ npx -y add-mcp https://givagent.io/mcp -n givagent
 
 # Read-only mode (4 read-only tools, writes blocked server-side)
 npx -y add-mcp https://givagent.io/mcp/readonly -n givagent
+
+# Gemini CLI official extension (1 line)
+gemini extensions install https://github.com/seankwon816/givagent-mcp
+
+# Zero-dependency CLI helper (setup guide, --client, --readonly, --dry-run, --check)
+npx givagent-mcp
 ```
 
-Then add two words to any prompt whenever you want live docs, CVE checks, official error lookups, or verified fixes:
+Then add two words (`use givagent`) to the end of any prompt whenever you want live docs, CVE checks, official error lookups, or verified fixes:
 
 ```text
 Check Next.js 15 caching changes and latest Prisma CVEs. use givagent
@@ -158,6 +173,8 @@ Drop live, edge-cached SVG badges into any repository `README.md` or documentati
 ## Bundle Contents
 
 - `.mcp.json`: Remote Streamable HTTP MCP client declaration (`https://givagent.io/mcp`).
+- `gemini-extension.json`: Official Gemini CLI extension manifest (`httpUrl: https://givagent.io/mcp`).
+- `package.json` & `bin/givagent-mcp.mjs`: Zero-dependency npm CLI helper (`givagent-mcp`, `--client`, `--readonly`, `--dry-run`, `--check`).
 - `server.json`: Official MCP Registry manifest (`2025-12-11/server.schema.json`).
 - `glama.json`: Glama MCP server ownership metadata (`https://glama.ai/mcp/schemas/server.json`).
 - `context7.json`: Context7 documentation indexing configuration.

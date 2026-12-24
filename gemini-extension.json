@@ -1,0 +1,11 @@
+{
+  "name": "givagent",
+  "version": "5.3.1",
+  "description": "Cut AI doc and OpenAPI tokens by 90%, check live package CVEs, official errors, and verified fixes in 5s.",
+  "mcpServers": {
+    "givagent": {
+      "httpUrl": "https://givagent.io/mcp",
+      "description": "GivAgent remote MCP server (free, zero sign-up)"
+    }
+  }
+}
