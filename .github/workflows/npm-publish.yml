@@ -1,0 +1,37 @@
+name: Publish givagent-mcp to npm
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Upgrade npm for OIDC Trusted Publishing
+        run: npm install -g npm@latest
+
+      - name: Verify CLI and package manifest
+        run: |
+          node --check bin/givagent-mcp.mjs
+          node bin/givagent-mcp.mjs --version
+          node bin/givagent-mcp.mjs --client json >/dev/null
+          npm pack --dry-run
+
+      - name: Publish with OIDC provenance
+        run: npm publish --provenance --access public
