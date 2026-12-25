@@ -3,7 +3,7 @@
 // public registry.npmjs.org exact version pairs to GivAgent /mcp/readonly.
 
 import { execFileSync } from "node:child_process";
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, readFileSync, statSync } from "node:fs";
 
 export const DEFAULT_READONLY_ENDPOINT = "https://givagent.io/mcp/readonly";
 export const MAX_LOCKFILE_BYTES = 2 * 1024 * 1024;
@@ -38,6 +38,18 @@ export function isPublicNpmResolvedUrl(resolvedUrl) {
 
 function isSafeNpmName(name) {
   return typeof name === "string" && name.length > 0 && name.length <= 214 && !name.includes("..") && VALID_NPM_NAME_RE.test(name);
+}
+
+function isScopedNpmName(name) {
+  return typeof name === "string" && name.startsWith("@");
+}
+
+export function readBoundedLockfileFromDisk(filePath, maxBytes = MAX_LOCKFILE_BYTES) {
+  const st = statSync(filePath);
+  if (st.size > maxBytes) {
+    throw new Error(`package-lock.json exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB local cap (${st.size} bytes).`);
+  }
+  return readFileSync(filePath, "utf8");
 }
 
 function extractPackageNameFromLockKey(key) {
@@ -82,6 +94,7 @@ export function parseNpmLockfileV3(rawText, options = {}) {
 
   const directInstalled = new Map();
   const majorsByPackage = new Map();
+  const allPublicRegistryByPackage = new Map();
   let packageEntryCount = 0;
 
   for (const [key, meta] of Object.entries(packages)) {
@@ -89,6 +102,12 @@ export function parseNpmLockfileV3(rawText, options = {}) {
     packageEntryCount += 1;
     const pkgName = extractPackageNameFromLockKey(key);
     if (!pkgName) continue;
+
+    const isAlias = typeof meta.name === "string" && meta.name.trim() !== "" && meta.name.trim() !== pkgName;
+    const isLink = meta.link === true;
+    const isPublicRegistry = !isAlias && !isLink && isSafeNpmName(pkgName) && isPublicNpmResolvedUrl(meta.resolved);
+    const prevPub = allPublicRegistryByPackage.get(pkgName);
+    allPublicRegistryByPackage.set(pkgName, prevPub === undefined ? isPublicRegistry : prevPub && isPublicRegistry);
 
     const sem = parseStableSemver(meta.version);
     if (sem) {
@@ -101,15 +120,15 @@ export function parseNpmLockfileV3(rawText, options = {}) {
     }
 
     if (key === `node_modules/${pkgName}` && directDeclared.has(pkgName)) {
-      const isAlias = typeof meta.name === "string" && meta.name.trim() !== "" && meta.name.trim() !== pkgName;
-      const isLink = meta.link === true;
-      const isPublic = !isAlias && !isLink && isSafeNpmName(pkgName) && isPublicNpmResolvedUrl(meta.resolved);
+      const isScoped = isScopedNpmName(pkgName);
       directInstalled.set(pkgName, {
         name: pkgName,
         declaredSpec: directDeclared.get(pkgName) ?? null,
         version: typeof meta.version === "string" ? meta.version.trim() : null,
         stableSemver: sem,
-        isPublic,
+        isScoped,
+        isPublicRegistry,
+        isPublic: isPublicRegistry && !isScoped,
         excludedReason: isLink
           ? "workspace_or_link"
           : isAlias
@@ -118,9 +137,11 @@ export function parseNpmLockfileV3(rawText, options = {}) {
               ? "invalid_name"
               : !isPublicNpmResolvedUrl(meta.resolved)
                 ? "non_public_registry"
-                : !sem
-                  ? "prerelease_or_non_semver"
-                  : null,
+                : isScoped
+                  ? "scoped_requires_allowlist"
+                  : !sem
+                    ? "prerelease_or_non_semver"
+                    : null,
       });
     }
   }
@@ -128,7 +149,12 @@ export function parseNpmLockfileV3(rawText, options = {}) {
   const multiMajorPackages = [];
   for (const [name, majors] of majorsByPackage.entries()) {
     if (majors.size > 1 && directDeclared.has(name)) {
-      multiMajorPackages.push({ name, majors: [...majors].sort((a, b) => a - b) });
+      multiMajorPackages.push({
+        name,
+        majors: [...majors].sort((a, b) => a - b),
+        isScoped: isScopedNpmName(name),
+        allPublicRegistry: allPublicRegistryByPackage.get(name) === true,
+      });
     }
   }
   multiMajorPackages.sort((a, b) => a.name.localeCompare(b.name));
@@ -160,6 +186,24 @@ export function diffDirectLockfileVersions(baseLock, headLock, options = {}) {
     ...new Set([...baseLock.directDeclared.keys(), ...headLock.directDeclared.keys()]),
   ].sort();
 
+  // Enforce identical privacy eligibility across ALL outputs (network, Markdown, and --json).
+  // Scoped npm packages (@org/pkg) can be private even on registry.npmjs.org, so they require --allow.
+  const evaluateExportEligibility = (name, inst) => {
+    if (!inst) return { allowed: false, reason: "missing_lockfile_entry" };
+    if (!inst.isPublicRegistry) return { allowed: false, reason: inst.excludedReason ?? "non_public_registry" };
+    const lower = name.toLowerCase();
+    if (inst.isScoped && !(allowSet && allowSet.has(lower))) {
+      return { allowed: false, reason: "scoped_requires_allowlist" };
+    }
+    if (allowSet && !allowSet.has(lower)) {
+      return { allowed: false, reason: "not_in_allowlist" };
+    }
+    if (!inst.stableSemver) {
+      return { allowed: false, reason: "prerelease_or_non_semver" };
+    }
+    return { allowed: true, reason: null };
+  };
+
   for (const name of allDirectNames) {
     const baseSpec = baseLock.directDeclared.get(name) ?? null;
     const headSpec = headLock.directDeclared.get(name) ?? null;
@@ -167,11 +211,21 @@ export function diffDirectLockfileVersions(baseLock, headLock, options = {}) {
     const headInst = headLock.directInstalled.get(name) ?? null;
 
     if (baseSpec === null && headSpec !== null) {
-      added.push({ name, version: headInst?.version ?? null, isPublic: Boolean(headInst?.isPublic) });
+      const check = evaluateExportEligibility(name, headInst);
+      if (check.allowed) {
+        added.push({ name, version: headInst.stableSemver.raw, isPublic: true });
+      } else {
+        excluded.push({ reason: check.reason });
+      }
       continue;
     }
     if (baseSpec !== null && headSpec === null) {
-      removed.push({ name, version: baseInst?.version ?? null, isPublic: Boolean(baseInst?.isPublic) });
+      const check = evaluateExportEligibility(name, baseInst);
+      if (check.allowed) {
+        removed.push({ name, version: baseInst.stableSemver.raw, isPublic: true });
+      } else {
+        excluded.push({ reason: check.reason });
+      }
       continue;
     }
 
@@ -179,25 +233,20 @@ export function diffDirectLockfileVersions(baseLock, headLock, options = {}) {
     const headVer = headInst?.version ?? null;
     if (baseVer === headVer) {
       if (baseSpec !== headSpec) {
-        declarationOnly.push({ name, fromSpec: baseSpec, toSpec: headSpec, installedVersion: headVer });
+        const check = evaluateExportEligibility(name, headInst ?? baseInst);
+        if (check.allowed) {
+          declarationOnly.push({ name, fromSpec: baseSpec, toSpec: headSpec, installedVersion: headVer });
+        } else {
+          excluded.push({ reason: check.reason });
+        }
       }
       continue;
     }
 
-    const publicBoth = Boolean(baseInst?.isPublic && headInst?.isPublic);
-    const semBoth = Boolean(baseInst?.stableSemver && headInst?.stableSemver);
-    if (!publicBoth || !semBoth) {
-      excluded.push({
-        reason:
-          !publicBoth
-            ? (headInst?.excludedReason ?? baseInst?.excludedReason ?? "non_public_registry")
-            : "prerelease_or_non_semver",
-      });
-      continue;
-    }
-
-    if (allowSet && !allowSet.has(name.toLowerCase())) {
-      excluded.push({ reason: "not_in_allowlist" });
+    const baseCheck = evaluateExportEligibility(name, baseInst);
+    const headCheck = evaluateExportEligibility(name, headInst);
+    if (!baseCheck.allowed || !headCheck.allowed) {
+      excluded.push({ reason: !headCheck.allowed ? headCheck.reason : baseCheck.reason });
       continue;
     }
 
@@ -208,6 +257,16 @@ export function diffDirectLockfileVersions(baseLock, headLock, options = {}) {
       downgraded.push({ name, fromVersion: baseInst.stableSemver.raw, toVersion: headInst.stableSemver.raw });
     }
   }
+
+  const publicMultiMajor = headLock.multiMajorPackages
+    .filter((m) => {
+      if (!m.allPublicRegistry) return false;
+      const lower = m.name.toLowerCase();
+      if (m.isScoped && !(allowSet && allowSet.has(lower))) return false;
+      if (allowSet && !allowSet.has(lower)) return false;
+      return true;
+    })
+    .map(({ name, majors }) => ({ name, majors }));
 
   return {
     baseEntryCount: baseLock.packageEntryCount,
@@ -221,7 +280,7 @@ export function diffDirectLockfileVersions(baseLock, headLock, options = {}) {
     declarationOnly,
     excludedCount: excluded.length,
     excludedReasons: countByReason(excluded),
-    multiMajorCoexistence: headLock.multiMajorPackages,
+    multiMajorCoexistence: publicMultiMajor,
   };
 }
 
@@ -385,7 +444,7 @@ Options:
   --base-file <path>       Read base package-lock.json directly from disk
   --head-file <path>       Read head package-lock.json directly from disk
   --pair <from,to>         Review one exact pair: npm:<pkg>@<from>,npm:<pkg>@<to>
-  --allow <pkg1,pkg2>      Only include these public package names
+  --allow <pkg1,pkg2>      Explicit allowlist (required to include @scoped packages)
   --max <1..3>             Max public pairs to query sequentially (default 3, cap 3)
   --send                   Send approved public version pairs to /mcp/readonly
   --summary-file <path>    Append compact Markdown summary to a file (e.g. GitHub Job Summary)
@@ -432,8 +491,8 @@ export async function runReviewCli(argv, deps = {}) {
     if (pairArg) {
       candidatePairs = [parsePairSpec(pairArg)];
     } else if (baseFile && headFile) {
-      const baseLock = parseNpmLockfileV3(readFileSync(baseFile, "utf8"));
-      const headLock = parseNpmLockfileV3(readFileSync(headFile, "utf8"));
+      const baseLock = parseNpmLockfileV3(readBoundedLockfileFromDisk(baseFile));
+      const headLock = parseNpmLockfileV3(readBoundedLockfileFromDisk(headFile));
       const allowPackages = allowRaw ? allowRaw.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
       diffSummary = diffDirectLockfileVersions(baseLock, headLock, { allowPackages });
       candidatePairs = diffSummary.upgraded;
