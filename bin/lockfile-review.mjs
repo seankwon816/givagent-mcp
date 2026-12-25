@@ -44,6 +44,32 @@ function isScopedNpmName(name) {
   return typeof name === "string" && name.startsWith("@");
 }
 
+function isSafeDeclarationSpec(spec) {
+  if (typeof spec !== "string") return false;
+  const s = spec.trim();
+  if (!s || s.length > 64) return false;
+  if (/^(?:npm:|file:|link:|workspace:|git\+|git:|https?:|github:|bitbucket:|gitlab:)/i.test(s)) return false;
+  if (s.includes("/") || s.includes("@")) return false;
+  return true;
+}
+
+function normalizeAllowSet(allowPackages) {
+  return Array.isArray(allowPackages) && allowPackages.length > 0
+    ? new Set(allowPackages.map((s) => s.trim().toLowerCase()).filter(Boolean))
+    : null;
+}
+
+function evaluateAllowlistPolicy(name, allowSet) {
+  const lower = name.toLowerCase();
+  if (isScopedNpmName(name) && !(allowSet && allowSet.has(lower))) {
+    return { allowed: false, reason: "scoped_requires_allowlist" };
+  }
+  if (allowSet && !allowSet.has(lower)) {
+    return { allowed: false, reason: "not_in_allowlist" };
+  }
+  return { allowed: true, reason: null };
+}
+
 export function readBoundedLockfileFromDisk(filePath, maxBytes = MAX_LOCKFILE_BYTES) {
   const st = statSync(filePath);
   if (st.size > maxBytes) {
@@ -170,10 +196,7 @@ export function parseNpmLockfileV3(rawText, options = {}) {
 }
 
 export function diffDirectLockfileVersions(baseLock, headLock, options = {}) {
-  const allowSet =
-    Array.isArray(options.allowPackages) && options.allowPackages.length > 0
-      ? new Set(options.allowPackages.map((s) => s.trim().toLowerCase()).filter(Boolean))
-      : null;
+  const allowSet = normalizeAllowSet(options.allowPackages);
 
   const upgraded = [];
   const downgraded = [];
@@ -191,13 +214,8 @@ export function diffDirectLockfileVersions(baseLock, headLock, options = {}) {
   const evaluateExportEligibility = (name, inst) => {
     if (!inst) return { allowed: false, reason: "missing_lockfile_entry" };
     if (!inst.isPublicRegistry) return { allowed: false, reason: inst.excludedReason ?? "non_public_registry" };
-    const lower = name.toLowerCase();
-    if (inst.isScoped && !(allowSet && allowSet.has(lower))) {
-      return { allowed: false, reason: "scoped_requires_allowlist" };
-    }
-    if (allowSet && !allowSet.has(lower)) {
-      return { allowed: false, reason: "not_in_allowlist" };
-    }
+    const policy = evaluateAllowlistPolicy(name, allowSet);
+    if (!policy.allowed) return policy;
     if (!inst.stableSemver) {
       return { allowed: false, reason: "prerelease_or_non_semver" };
     }
@@ -233,11 +251,22 @@ export function diffDirectLockfileVersions(baseLock, headLock, options = {}) {
     const headVer = headInst?.version ?? null;
     if (baseVer === headVer) {
       if (baseSpec !== headSpec) {
-        const check = evaluateExportEligibility(name, headInst ?? baseInst);
-        if (check.allowed) {
+        const baseCheck = evaluateExportEligibility(name, baseInst);
+        const headCheck = evaluateExportEligibility(name, headInst);
+        if (
+          baseCheck.allowed &&
+          headCheck.allowed &&
+          isSafeDeclarationSpec(baseSpec) &&
+          isSafeDeclarationSpec(headSpec)
+        ) {
           declarationOnly.push({ name, fromSpec: baseSpec, toSpec: headSpec, installedVersion: headVer });
         } else {
-          excluded.push({ reason: check.reason });
+          const reason = !headCheck.allowed
+            ? headCheck.reason
+            : !baseCheck.allowed
+              ? baseCheck.reason
+              : "non_public_spec";
+          excluded.push({ reason });
         }
       }
       continue;
@@ -261,10 +290,8 @@ export function diffDirectLockfileVersions(baseLock, headLock, options = {}) {
   const publicMultiMajor = headLock.multiMajorPackages
     .filter((m) => {
       if (!m.allPublicRegistry) return false;
-      const lower = m.name.toLowerCase();
-      if (m.isScoped && !(allowSet && allowSet.has(lower))) return false;
-      if (allowSet && !allowSet.has(lower)) return false;
-      return true;
+      const directCheck = evaluateExportEligibility(m.name, headLock.directInstalled.get(m.name) ?? null);
+      return directCheck.allowed;
     })
     .map(({ name, majors }) => ({ name, majors }));
 
@@ -330,7 +357,8 @@ function readGitFileAtRef(ref, relPath) {
 }
 
 function formatRerunCommand(pair) {
-  return `npx givagent-mcp review --pair npm:${pair.name}@${pair.fromVersion},npm:${pair.name}@${pair.toVersion} --send`;
+  const allowPart = isScopedNpmName(pair.name) ? ` --allow ${pair.name}` : "";
+  return `npx givagent-mcp review --pair npm:${pair.name}@${pair.fromVersion},npm:${pair.name}@${pair.toVersion}${allowPart} --send`;
 }
 
 export async function queryGivAgentVersionDiff(pair, options = {}) {
@@ -486,20 +514,29 @@ export async function runReviewCli(argv, deps = {}) {
 
   let diffSummary = null;
   let candidatePairs = [];
+  const allowPackages = allowRaw ? allowRaw.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
+  const allowSet = normalizeAllowSet(allowPackages);
 
   try {
     if (pairArg) {
-      candidatePairs = [parsePairSpec(pairArg)];
+      const parsedPair = parsePairSpec(pairArg);
+      const policy = evaluateAllowlistPolicy(parsedPair.name, allowSet);
+      if (!policy.allowed) {
+        throw new Error(
+          policy.reason === "scoped_requires_allowlist"
+            ? "Scoped package in --pair requires explicit consent via --allow <@scope/pkg>."
+            : "Package in --pair is excluded by --allow.",
+        );
+      }
+      candidatePairs = [parsedPair];
     } else if (baseFile && headFile) {
       const baseLock = parseNpmLockfileV3(readBoundedLockfileFromDisk(baseFile));
       const headLock = parseNpmLockfileV3(readBoundedLockfileFromDisk(headFile));
-      const allowPackages = allowRaw ? allowRaw.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
       diffSummary = diffDirectLockfileVersions(baseLock, headLock, { allowPackages });
       candidatePairs = diffSummary.upgraded;
     } else if (baseRef && headRef) {
       const baseLock = parseNpmLockfileV3(readGitFileAtRef(baseRef, "package-lock.json"));
       const headLock = parseNpmLockfileV3(readGitFileAtRef(headRef, "package-lock.json"));
-      const allowPackages = allowRaw ? allowRaw.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
       diffSummary = diffDirectLockfileVersions(baseLock, headLock, { allowPackages });
       candidatePairs = diffSummary.upgraded;
     } else {

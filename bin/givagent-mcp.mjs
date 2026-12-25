@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
 
-const VERSION = "5.3.2";
+const VERSION = "5.3.3";
 const BASE = "https://givagent.io";
 const REPO_URL = "https://github.com/seankwon816/givagent-mcp";
 
