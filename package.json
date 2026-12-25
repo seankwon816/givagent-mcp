@@ -1,6 +1,6 @@
 {
   "name": "givagent-mcp",
-  "version": "5.3.3",
+  "version": "5.4.0",
   "type": "module",
   "license": "MIT",
   "description": "Install GivAgent remote MCP server in 5 seconds: cut AI doc and OpenAPI tokens by 90%, check live package CVEs, official errors, and verified fixes.",
@@ -8,8 +8,12 @@
     "givagent-mcp": "./bin/givagent-mcp.mjs"
   },
   "files": [
+    "action.yml",
     "bin/givagent-mcp.mjs",
     "bin/lockfile-review.mjs",
+    "bin/github-action.mjs",
+    "bin/parsers/public-scopes.mjs",
+    "bin/parsers/multi-lockfile-parsers.mjs",
     "README.md",
     "LICENSE",
     "server.json",

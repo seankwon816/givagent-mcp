@@ -102,9 +102,9 @@ Do not edit repository files automatically. Only if the user explicitly asks to 
 
 ```markdown
 ## GivAgent MCP Rules (Optional Opt-In)
-- Audit dependency manifests or Dockerfiles with `lookup_facts({ manifest })` before upgrades, pass `seen_revisions` on repeat sessions, or compare two exact npm versions with `lookup_facts({ names: ["npm:<pkg>@<from>", "npm:<pkg>@<to>"], fields: ["diff"] })`.
+- Audit dependency manifests or Dockerfiles with `lookup_facts({ manifest })` before upgrades, pass `seen_revisions` on repeat sessions, or compare two exact versions (`npm`, `pypi`, `cargo`, `go`) with `lookup_facts({ names: ["<eco>:<pkg>@<from>", "<eco>:<pkg>@<to>"], fields: ["diff"] })`.
 - Verify package versions, OSV CVEs, runtime EOL, or official error codes (`TS2322`, `E0506`, `ERR_REQUIRE_ESM`, `23505`, `pydantic:*`) via `lookup_facts({ names: [...] })`.
-- Read external official docs or OpenAPI YAML specs via `read_clean({ url })`, or look up version-pinned npm repo docs without a URL via `find_for_task({ task: "docs npm:<pkg>@<x.y.z> <topic>" })`.
+- Read external official docs or OpenAPI YAML specs via `read_clean({ url })`, or look up version-pinned repo docs without a URL via `find_for_task({ task: "docs <eco>:<pkg>@<x.y.z> <topic>" })` (`npm`, `pypi`, `cargo`, `go`).
 - Compare live LLM pricing and context limits with `find_for_task({ task })`.
 - Only after reproducing a non-obvious trap without secrets, optionally share or confirm it via `share_or_verify_gotcha`.
 ```

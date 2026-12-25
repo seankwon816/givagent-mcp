@@ -1,0 +1,67 @@
+name: GivAgent PR Dependency Review
+description: Zero-key multi-ecosystem dependency diff, runtime floor, OSV CVE, and verified gotcha review for pull requests.
+author: SJK Systems
+
+branding:
+  icon: shield
+  color: gray-dark
+
+inputs:
+  lockfile:
+    description: Optional relative path to lockfile (auto-detects package-lock.json, pnpm-lock.yaml, uv.lock, requirements.txt, Cargo.lock, go.mod when omitted).
+    required: false
+    default: ""
+  base_ref:
+    description: Optional base git ref or SHA (auto-detected from pull_request event when omitted).
+    required: false
+    default: ""
+  head_ref:
+    description: Optional head git ref or SHA (defaults to pull_request head SHA or HEAD).
+    required: false
+    default: ""
+  allow_packages:
+    description: Optional comma-separated allowlist for custom or private @scoped packages.
+    required: false
+    default: ""
+  max_pairs:
+    description: Maximum public upgraded pairs to query sequentially per run (1 to 5).
+    required: false
+    default: "5"
+  post_pr_comment:
+    description: Set to true to post or update a single sticky PR comment when attention signals are found.
+    required: false
+    default: "false"
+  comment_on_clean:
+    description: Set to true to post a sticky PR comment even when zero attention signals are found.
+    required: false
+    default: "false"
+  soft_warn:
+    description: Fail-open on upstream API timeout or 5xx so CI pipelines are never blocked (default true).
+    required: false
+    default: "true"
+  fail_on_risk:
+    description: Exit non-zero when new CVEs, raised runtime floors, or matched gotchas are found (default false).
+    required: false
+    default: "false"
+  sarif_file:
+    description: Optional output path for SARIF 2.1.0 report.
+    required: false
+    default: ""
+  endpoint:
+    description: Override GivAgent read-only MCP endpoint.
+    required: false
+    default: "https://givagent.io/mcp/readonly"
+  github_token:
+    description: Optional GitHub token used only when post_pr_comment is true.
+    required: false
+    default: ""
+
+outputs:
+  upgraded_count:
+    description: Number of public direct dependency upgrades detected.
+  risk_count:
+    description: Number of attention signals (raised runtime floor, new CVEs, breaking notes, or matched gotchas).
+
+runs:
+  using: node20
+  main: bin/github-action.mjs

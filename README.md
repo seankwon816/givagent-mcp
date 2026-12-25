@@ -31,10 +31,10 @@ Use GivAgent read_clean on https://raw.githubusercontent.com/resend/resend-opena
 Pass my package.json (or pyproject.toml, requirements.txt, Cargo.toml, go.mod, or Dockerfile) directly to GivAgent lookup_facts manifest to check latest versions, OSV CVEs, and verified gotchas in one turn.
 ```
 
-3. **Compare two exact npm versions or read version-pinned official docs without a URL:**
+3. **Compare two exact package versions (`npm`, `pypi`, `cargo`, `go`) or read version-pinned official docs without a URL:**
 
 ```text
-Compare npm:vite@6.3.5 to npm:vite@7.3.5 using GivAgent lookup_facts with fields:["diff"], then check "docs npm:vite@8.0.0 build.rollupOptions" via find_for_task.
+Compare npm:next@14.2.15 to npm:next@15.1.0 (or pypi:pydantic@1.10.18 to pypi:pydantic@2.10.0) using GivAgent lookup_facts with fields:["diff"], then check "docs npm:next@15.1.0 caching" via find_for_task.
 ```
 
 ![GivAgent 22-second demo: 90% fewer doc tokens, 43.5% faster tasks, 5-second setup](assets/givagent-demo.gif)
@@ -73,8 +73,14 @@ gemini extensions install https://github.com/seankwon816/givagent-mcp
 # Zero-dependency CLI helper (setup guide, --client, --readonly, --dry-run, --check)
 npx givagent-mcp
 
-# Local-first PR dependency diff preview (npm lockfile v3, 0 network calls by default; add --send for live diff)
+# Local-first PR dependency diff preview across package-lock.json, pnpm-lock.yaml, uv.lock, requirements.txt, Cargo.lock, and go.mod (0 network calls by default; add --send for live diff)
 npx givagent-mcp review --base main --head HEAD
+```
+
+Or drop the zero-key 1-line GitHub Action into any pull request workflow (writes Job Summary with zero extra permissions, 0 network calls on clean PRs, optional `post_pr_comment: true` and SARIF 2.1.0):
+
+```yaml
+- uses: seankwon816/givagent-mcp@v5
 ```
 
 Then add two words (`use givagent`) to the end of any prompt whenever you want live docs, CVE checks, official error lookups, or verified fixes:

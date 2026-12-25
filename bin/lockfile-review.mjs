@@ -1,29 +1,40 @@
-// Zero-dependency npm package-lock.json v3 direct-dependency review helper for givagent-mcp.
+// Zero-dependency multi-lockfile PR dependency review helper for givagent-mcp.
+// Supports package-lock.json, pnpm-lock.yaml, uv.lock, requirements.txt, Cargo.lock, and go.mod.
 // Privacy-first: local preview is default (0 network calls); --send transmits only approved
-// public registry.npmjs.org exact version pairs to GivAgent /mcp/readonly.
+// public registry exact version pairs to GivAgent /mcp/readonly (0 calls on clean PRs).
 
 import { execFileSync } from "node:child_process";
-import { appendFileSync, readFileSync, statSync } from "node:fs";
+import { appendFileSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import {
+  compareStableVersion,
+  detectLockfileKind,
+  MAX_LOCKFILE_BYTES,
+  parseCargoLockfile,
+  parseGoModFile,
+  parsePnpmLockfile,
+  parseRequirementsTxt,
+  parseStableVersion,
+  parseUvLockfile,
+  SUPPORTED_LOCKFILE_FILES,
+} from "./parsers/multi-lockfile-parsers.mjs";
+import { isVerifiedPublicNpmScope } from "./parsers/public-scopes.mjs";
+
+export { detectLockfileKind, MAX_LOCKFILE_BYTES, SUPPORTED_LOCKFILE_FILES };
 
 export const DEFAULT_READONLY_ENDPOINT = "https://givagent.io/mcp/readonly";
-export const MAX_LOCKFILE_BYTES = 2 * 1024 * 1024;
-export const MAX_REMOTE_PAIRS = 3;
+export const MAX_REMOTE_PAIRS = 5;
 
-const EXACT_STABLE_SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)$/;
 const VALID_NPM_NAME_RE = /^(?:@[a-z0-9._-]+\/)?[a-z0-9._-]+$/;
+const VALID_PYPI_NAME_RE = /^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/i;
+const VALID_CARGO_NAME_RE = /^[a-z][a-z0-9_-]{0,63}$/i;
+const VALID_GO_MOD_RE = /^[a-z0-9.-]+\.[a-z]{2,}(?:\/[a-z0-9._-]+)+$/i;
 
 export function parseStableSemver(raw) {
-  if (typeof raw !== "string") return null;
-  const trimmed = raw.trim().replace(/^v/i, "");
-  const m = EXACT_STABLE_SEMVER_RE.exec(trimmed);
-  if (!m) return null;
-  return { major: Number(m[1]), minor: Number(m[2]), patch: Number(m[3]), raw: `${m[1]}.${m[2]}.${m[3]}` };
+  return parseStableVersion(raw, "npm");
 }
 
 export function compareStableSemver(a, b) {
-  if (a.major !== b.major) return a.major - b.major;
-  if (a.minor !== b.minor) return a.minor - b.minor;
-  return a.patch - b.patch;
+  return compareStableVersion(a, b);
 }
 
 export function isPublicNpmResolvedUrl(resolvedUrl) {
@@ -59,10 +70,14 @@ function normalizeAllowSet(allowPackages) {
     : null;
 }
 
-function evaluateAllowlistPolicy(name, allowSet) {
+function evaluateAllowlistPolicy(name, allowSet, ecosystem = "npm") {
   const lower = name.toLowerCase();
-  if (isScopedNpmName(name) && !(allowSet && allowSet.has(lower))) {
-    return { allowed: false, reason: "scoped_requires_allowlist" };
+  if (ecosystem === "npm" && isScopedNpmName(name)) {
+    const allowedByVerifiedOss = isVerifiedPublicNpmScope(name) && !allowSet;
+    const allowedByExplicit = Boolean(allowSet && allowSet.has(lower));
+    if (!allowedByVerifiedOss && !allowedByExplicit) {
+      return { allowed: false, reason: "scoped_requires_allowlist" };
+    }
   }
   if (allowSet && !allowSet.has(lower)) {
     return { allowed: false, reason: "not_in_allowlist" };
@@ -73,7 +88,7 @@ function evaluateAllowlistPolicy(name, allowSet) {
 export function readBoundedLockfileFromDisk(filePath, maxBytes = MAX_LOCKFILE_BYTES) {
   const st = statSync(filePath);
   if (st.size > maxBytes) {
-    throw new Error(`package-lock.json exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB local cap (${st.size} bytes).`);
+    throw new Error(`${filePath} exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB local cap (${st.size} bytes).`);
   }
   return readFileSync(filePath, "utf8");
 }
@@ -101,7 +116,7 @@ export function parseNpmLockfileV3(rawText, options = {}) {
     throw new Error("Invalid package-lock.json root object.");
   }
   if (parsed.lockfileVersion !== 3 && parsed.lockfileVersion !== 2) {
-    throw new Error(`Unsupported lockfileVersion (${String(parsed.lockfileVersion ?? "missing")}); npm lockfile v3 is required.`);
+    throw new Error(`Unsupported lockfileVersion (${String(parsed.lockfileVersion ?? "missing")}); npm lockfile v2/v3 is required.`);
   }
   const packages = parsed.packages;
   if (!packages || typeof packages !== "object" || Array.isArray(packages)) {
@@ -147,14 +162,16 @@ export function parseNpmLockfileV3(rawText, options = {}) {
 
     if (key === `node_modules/${pkgName}` && directDeclared.has(pkgName)) {
       const isScoped = isScopedNpmName(pkgName);
+      const scopeDefaultOk = !isScoped || isVerifiedPublicNpmScope(pkgName);
       directInstalled.set(pkgName, {
+        ecosystem: "npm",
         name: pkgName,
         declaredSpec: directDeclared.get(pkgName) ?? null,
         version: typeof meta.version === "string" ? meta.version.trim() : null,
         stableSemver: sem,
         isScoped,
         isPublicRegistry,
-        isPublic: isPublicRegistry && !isScoped,
+        isPublic: isPublicRegistry && scopeDefaultOk,
         excludedReason: isLink
           ? "workspace_or_link"
           : isAlias
@@ -163,7 +180,7 @@ export function parseNpmLockfileV3(rawText, options = {}) {
               ? "invalid_name"
               : !isPublicNpmResolvedUrl(meta.resolved)
                 ? "non_public_registry"
-                : isScoped
+                : !scopeDefaultOk
                   ? "scoped_requires_allowlist"
                   : !sem
                     ? "prerelease_or_non_semver"
@@ -186,6 +203,8 @@ export function parseNpmLockfileV3(rawText, options = {}) {
   multiMajorPackages.sort((a, b) => a.name.localeCompare(b.name));
 
   return {
+    ecosystem: "npm",
+    lockfileKind: "package-lock.json",
     lockfileVersion: parsed.lockfileVersion,
     packageEntryCount,
     directCount: directDeclared.size,
@@ -195,8 +214,20 @@ export function parseNpmLockfileV3(rawText, options = {}) {
   };
 }
 
+export function parseAnyLockfile(rawText, kind, options = {}) {
+  if (kind === "package-lock.json") return parseNpmLockfileV3(rawText, options);
+  if (kind === "pnpm-lock.yaml") return parsePnpmLockfile(rawText, options);
+  if (kind === "uv.lock") return parseUvLockfile(rawText, options);
+  if (kind === "requirements.txt") return parseRequirementsTxt(rawText, options);
+  if (kind === "Cargo.lock") return parseCargoLockfile(rawText, options);
+  if (kind === "go.mod") return parseGoModFile(rawText, options);
+  throw new Error(`Unsupported lockfile type "${String(kind)}". Supported: ${SUPPORTED_LOCKFILE_FILES.join(", ")}.`);
+}
+
 export function diffDirectLockfileVersions(baseLock, headLock, options = {}) {
   const allowSet = normalizeAllowSet(options.allowPackages);
+  const ecosystem = headLock.ecosystem ?? baseLock.ecosystem ?? "npm";
+  const lockfileKind = headLock.lockfileKind ?? baseLock.lockfileKind ?? "package-lock.json";
 
   const upgraded = [];
   const downgraded = [];
@@ -209,16 +240,12 @@ export function diffDirectLockfileVersions(baseLock, headLock, options = {}) {
     ...new Set([...baseLock.directDeclared.keys(), ...headLock.directDeclared.keys()]),
   ].sort();
 
-  // Enforce identical privacy eligibility across ALL outputs (network, Markdown, and --json).
-  // Scoped npm packages (@org/pkg) can be private even on registry.npmjs.org, so they require --allow.
   const evaluateExportEligibility = (name, inst) => {
     if (!inst) return { allowed: false, reason: "missing_lockfile_entry" };
     if (!inst.isPublicRegistry) return { allowed: false, reason: inst.excludedReason ?? "non_public_registry" };
-    const policy = evaluateAllowlistPolicy(name, allowSet);
+    const policy = evaluateAllowlistPolicy(name, allowSet, ecosystem);
     if (!policy.allowed) return policy;
-    if (!inst.stableSemver) {
-      return { allowed: false, reason: "prerelease_or_non_semver" };
-    }
+    if (!inst.stableSemver) return { allowed: false, reason: "prerelease_or_non_semver" };
     return { allowed: true, reason: null };
   };
 
@@ -230,20 +257,14 @@ export function diffDirectLockfileVersions(baseLock, headLock, options = {}) {
 
     if (baseSpec === null && headSpec !== null) {
       const check = evaluateExportEligibility(name, headInst);
-      if (check.allowed) {
-        added.push({ name, version: headInst.stableSemver.raw, isPublic: true });
-      } else {
-        excluded.push({ reason: check.reason });
-      }
+      if (check.allowed) added.push({ ecosystem, name, version: headInst.stableSemver.raw, isPublic: true });
+      else excluded.push({ reason: check.reason });
       continue;
     }
     if (baseSpec !== null && headSpec === null) {
       const check = evaluateExportEligibility(name, baseInst);
-      if (check.allowed) {
-        removed.push({ name, version: baseInst.stableSemver.raw, isPublic: true });
-      } else {
-        excluded.push({ reason: check.reason });
-      }
+      if (check.allowed) removed.push({ ecosystem, name, version: baseInst.stableSemver.raw, isPublic: true });
+      else excluded.push({ reason: check.reason });
       continue;
     }
 
@@ -259,13 +280,9 @@ export function diffDirectLockfileVersions(baseLock, headLock, options = {}) {
           isSafeDeclarationSpec(baseSpec) &&
           isSafeDeclarationSpec(headSpec)
         ) {
-          declarationOnly.push({ name, fromSpec: baseSpec, toSpec: headSpec, installedVersion: headVer });
+          declarationOnly.push({ ecosystem, name, fromSpec: baseSpec, toSpec: headSpec, installedVersion: headVer });
         } else {
-          const reason = !headCheck.allowed
-            ? headCheck.reason
-            : !baseCheck.allowed
-              ? baseCheck.reason
-              : "non_public_spec";
+          const reason = !headCheck.allowed ? headCheck.reason : !baseCheck.allowed ? baseCheck.reason : "non_public_spec";
           excluded.push({ reason });
         }
       }
@@ -279,15 +296,15 @@ export function diffDirectLockfileVersions(baseLock, headLock, options = {}) {
       continue;
     }
 
-    const cmp = compareStableSemver(baseInst.stableSemver, headInst.stableSemver);
+    const cmp = compareStableVersion(baseInst.stableSemver, headInst.stableSemver);
     if (cmp < 0) {
-      upgraded.push({ name, fromVersion: baseInst.stableSemver.raw, toVersion: headInst.stableSemver.raw });
+      upgraded.push({ ecosystem, name, fromVersion: baseInst.stableSemver.raw, toVersion: headInst.stableSemver.raw });
     } else if (cmp > 0) {
-      downgraded.push({ name, fromVersion: baseInst.stableSemver.raw, toVersion: headInst.stableSemver.raw });
+      downgraded.push({ ecosystem, name, fromVersion: baseInst.stableSemver.raw, toVersion: headInst.stableSemver.raw });
     }
   }
 
-  const publicMultiMajor = headLock.multiMajorPackages
+  const publicMultiMajor = (headLock.multiMajorPackages ?? [])
     .filter((m) => {
       if (!m.allPublicRegistry) return false;
       const directCheck = evaluateExportEligibility(m.name, headLock.directInstalled.get(m.name) ?? null);
@@ -296,6 +313,8 @@ export function diffDirectLockfileVersions(baseLock, headLock, options = {}) {
     .map(({ name, majors }) => ({ name, majors }));
 
   return {
+    ecosystem,
+    lockfileKind,
     baseEntryCount: baseLock.packageEntryCount,
     headEntryCount: headLock.packageEntryCount,
     baseDirectCount: baseLock.directCount,
@@ -313,41 +332,52 @@ export function diffDirectLockfileVersions(baseLock, headLock, options = {}) {
 
 function countByReason(entries) {
   const counts = {};
-  for (const item of entries) {
-    counts[item.reason] = (counts[item.reason] ?? 0) + 1;
-  }
+  for (const item of entries) counts[item.reason] = (counts[item.reason] ?? 0) + 1;
   return counts;
 }
 
 export function parsePairSpec(rawPair) {
   const parts = String(rawPair ?? "").split(",").map((s) => s.trim()).filter(Boolean);
   if (parts.length !== 2) {
-    throw new Error('Expected --pair "npm:<pkg>@<from>,npm:<pkg>@<to>".');
+    throw new Error('Expected --pair "<eco>:<pkg>@<from>,<eco>:<pkg>@<to>" (npm, pypi, cargo, go).');
   }
   const parseOne = (item) => {
-    if (!item.toLowerCase().startsWith("npm:")) {
-      throw new Error(`Only exact public npm targets are supported in --pair: "${item}"`);
+    const colon = item.indexOf(":");
+    if (colon <= 0) throw new Error(`Missing ecosystem prefix in --pair: "${item}"`);
+    const ecosystem = item.slice(0, colon).trim().toLowerCase();
+    if (!["npm", "pypi", "cargo", "go"].includes(ecosystem)) {
+      throw new Error(`Unsupported ecosystem "${ecosystem}" in --pair (supported: npm, pypi, cargo, go).`);
     }
-    const rest = item.slice(4);
+    const rest = item.slice(colon + 1);
     const at = rest.lastIndexOf("@");
     if (at <= 0 || at >= rest.length - 1) throw new Error(`Missing exact version in --pair item: "${item}"`);
-    const name = rest.slice(0, at).trim().toLowerCase();
-    const sem = parseStableSemver(rest.slice(at + 1));
-    if (!isSafeNpmName(name) || !sem) throw new Error(`Invalid npm package or stable SemVer in --pair: "${item}"`);
-    return { name, version: sem.raw, sem };
+    const rawName = rest.slice(0, at).trim();
+    const name = ecosystem === "go" ? rawName : rawName.toLowerCase();
+    const validName =
+      ecosystem === "npm" ? isSafeNpmName(name)
+        : ecosystem === "pypi" ? VALID_PYPI_NAME_RE.test(name)
+          : ecosystem === "cargo" ? VALID_CARGO_NAME_RE.test(name)
+            : VALID_GO_MOD_RE.test(name);
+    const sem = parseStableVersion(rest.slice(at + 1), ecosystem);
+    if (!validName || !sem) throw new Error(`Invalid ${ecosystem} package or stable version in --pair: "${item}"`);
+    return { ecosystem, name, version: sem.raw, sem };
   };
   const from = parseOne(parts[0]);
   const to = parseOne(parts[1]);
-  if (from.name !== to.name) throw new Error(`Pair packages do not match: "${from.name}" vs "${to.name}".`);
-  if (compareStableSemver(from.sem, to.sem) >= 0) {
+  if (from.ecosystem !== to.ecosystem) throw new Error(`Pair ecosystems do not match: "${from.ecosystem}" vs "${to.ecosystem}".`);
+  if (from.name.toLowerCase() !== to.name.toLowerCase()) throw new Error(`Pair packages do not match: "${from.name}" vs "${to.name}".`);
+  if (compareStableVersion(from.sem, to.sem) >= 0) {
     throw new Error(`Pair must be ascending (from < to): ${from.version} -> ${to.version}.`);
   }
-  return { name: from.name, fromVersion: from.version, toVersion: to.version };
+  return { ecosystem: from.ecosystem, name: from.name, fromVersion: from.version, toVersion: to.version };
 }
 
 function readGitFileAtRef(ref, relPath) {
   if (!/^[a-zA-Z0-9._/~^-]{1,120}$/.test(ref) || ref.startsWith("-")) {
     throw new Error(`Invalid git ref: "${ref}"`);
+  }
+  if (!relPath || relPath.includes("..") || relPath.startsWith("/") || relPath.startsWith("-")) {
+    throw new Error(`Invalid lockfile path: "${relPath}"`);
   }
   return execFileSync("git", ["show", `${ref}:${relPath}`], {
     encoding: "utf8",
@@ -357,32 +387,45 @@ function readGitFileAtRef(ref, relPath) {
 }
 
 function formatRerunCommand(pair) {
-  const allowPart = isScopedNpmName(pair.name) ? ` --allow ${pair.name}` : "";
-  return `npx givagent-mcp review --pair npm:${pair.name}@${pair.fromVersion},npm:${pair.name}@${pair.toVersion}${allowPart} --send`;
+  const eco = pair.ecosystem ?? "npm";
+  const needsAllow = eco === "npm" && isScopedNpmName(pair.name) && !isVerifiedPublicNpmScope(pair.name);
+  const allowPart = needsAllow ? ` --allow ${pair.name}` : "";
+  return `npx givagent-mcp review --pair ${eco}:${pair.name}@${pair.fromVersion},${eco}:${pair.name}@${pair.toVersion}${allowPart} --send`;
 }
 
 export async function queryGivAgentVersionDiff(pair, options = {}) {
+  const eco = pair.ecosystem ?? "npm";
   const endpoint = options.endpoint ?? DEFAULT_READONLY_ENDPOINT;
   const fetchFn = options.fetchFn ?? fetch;
-  const res = await fetchFn(endpoint, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "tools/call",
-      params: {
-        name: "lookup_facts",
-        arguments: {
-          names: [`npm:${pair.name}@${pair.fromVersion}`, `npm:${pair.name}@${pair.toVersion}`],
-          fields: ["diff"],
-        },
+  let res;
+  try {
+    res = await fetchFn(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        "User-Agent": "givagent-mcp-review/5.4.0 (+ci)",
+        "X-GivAgent-Surface": "ci-review",
       },
-    }),
-    signal: AbortSignal.timeout(10_000),
-  });
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "lookup_facts",
+          arguments: {
+            names: [`${eco}:${pair.name}@${pair.fromVersion}`, `${eco}:${pair.name}@${pair.toVersion}`],
+            fields: ["diff"],
+          },
+        },
+      }),
+      signal: AbortSignal.timeout(10_000),
+    });
+  } catch (err) {
+    return { ok: false, upstreamError: true, error: err instanceof Error ? err.message : "Network error" };
+  }
   if (!res.ok) {
-    return { ok: false, error: `HTTP ${res.status} from ${endpoint}` };
+    return { ok: false, upstreamError: res.status >= 500 || res.status === 429, error: `HTTP ${res.status} from ${endpoint}` };
   }
   const raw = await res.text();
   const dataLine = raw.split("\n").find((l) => l.startsWith("data:"));
@@ -391,16 +434,72 @@ export async function queryGivAgentVersionDiff(pair, options = {}) {
   const text = result?.content?.[0]?.text ?? "";
   const structured = result?.structuredContent ?? {};
   if (result.isError === true || structured.status !== "ok") {
-    return { ok: false, error: structured.reason ?? (text || "Version diff failed"), structured };
+    return { ok: false, upstreamError: structured.status === "upstream_error", error: structured.reason ?? (text || "Version diff failed"), structured };
   }
   return { ok: true, text, structured };
 }
 
+export function extractAttentionSignals(remoteResults) {
+  const signals = [];
+  for (const item of remoteResults) {
+    if (!item.res.ok) continue;
+    const s = item.res.structured ?? {};
+    const eco = item.pair.ecosystem ?? s.ecosystem ?? "npm";
+    const rf = s.runtime_floor ?? (s.engines_node ? { field: "engines.node", ...s.engines_node } : null);
+    if (rf && rf.status === "raised") {
+      signals.push({ kind: "runtime_floor_raised", pair: item.pair, eco, detail: `${rf.field} raised (${rf.from ?? "none"} -> ${rf.to ?? "none"})` });
+    }
+    const osv = s.osv ?? {};
+    if (typeof osv.newly_introduced_count === "number" && osv.newly_introduced_count > 0) {
+      signals.push({ kind: "new_osv_cve", pair: item.pair, eco, detail: `${osv.newly_introduced_count} new OSV advisory(s): ${(osv.newly_introduced_ids ?? []).join(", ")}` });
+    }
+    if (s.deprecated?.status === "newly_deprecated") {
+      signals.push({ kind: "newly_deprecated", pair: item.pair, eco, detail: `target version is deprecated/yanked/retracted` });
+    }
+    if (Array.isArray(s.releases_in_window) && s.releases_in_window.length > 0) {
+      signals.push({ kind: "breaking_release", pair: item.pair, eco, detail: `${s.releases_in_window.length} breaking release note(s) in window` });
+    }
+    if (Array.isArray(s.matched_gotchas) && s.matched_gotchas.length > 0) {
+      signals.push({ kind: "matched_gotcha", pair: item.pair, eco, detail: `${s.matched_gotchas.length} verified gotcha(s): ${s.matched_gotchas.map((g) => g.slug).join(", ")}` });
+    }
+  }
+  return signals;
+}
+
+export function buildReviewSarif({ lockfilePath, attentionSignals }) {
+  return {
+    version: "2.1.0",
+    $schema: "https://json.schemastore.org/sarif-2.1.0.json",
+    runs: [
+      {
+        tool: {
+          driver: {
+            name: "GivAgent PR Dependency Review",
+            version: "5.4.0",
+            informationUri: "https://givagent.io",
+          },
+        },
+        results: attentionSignals.map((sig) => ({
+          ruleId: `givagent/${sig.kind}`,
+          level: sig.kind === "new_osv_cve" ? "error" : "warning",
+          message: {
+            text: `${sig.eco}:${sig.pair.name} ${sig.pair.fromVersion} -> ${sig.pair.toVersion}: ${sig.detail}`,
+          },
+          locations: lockfilePath
+            ? [{ physicalLocation: { artifactLocation: { uri: lockfilePath } } }]
+            : [],
+        })),
+      },
+    ],
+  };
+}
+
 export function renderReviewMarkdown({ diffSummary, selectedPairs, remoteResults, mode }) {
-  const lines = ["## GivAgent PR Dependency Review (npm lockfile v3 direct deps)"];
+  const lockKind = diffSummary?.lockfileKind ?? "dependency lockfile";
+  const lines = [`## GivAgent PR Dependency Review (${lockKind} direct deps)`];
   if (diffSummary) {
     lines.push(
-      `Scope: ${diffSummary.baseDirectCount} -> ${diffSummary.headDirectCount} direct deps (${diffSummary.baseEntryCount} -> ${diffSummary.headEntryCount} lockfile entries) | ${diffSummary.upgraded.length} public upgrade(s) | ${diffSummary.excludedCount} non-public/excluded locally (never sent).`,
+      `Scope: ${diffSummary.baseDirectCount} -> ${diffSummary.headDirectCount} direct deps (${diffSummary.baseEntryCount} -> ${diffSummary.headEntryCount} entries) | ${diffSummary.upgraded.length} public upgrade(s) | ${diffSummary.excludedCount} non-public/excluded locally (never sent).`,
     );
     if (diffSummary.multiMajorCoexistence.length > 0) {
       const mm = diffSummary.multiMajorCoexistence
@@ -412,7 +511,7 @@ export function renderReviewMarkdown({ diffSummary, selectedPairs, remoteResults
   }
 
   if (selectedPairs.length === 0) {
-    lines.push("No public direct npm upgrades detected. 0 network calls made.");
+    lines.push("No public direct dependency upgrades detected. 0 network calls made.");
     return lines.join("\n");
   }
 
@@ -420,7 +519,8 @@ export function renderReviewMarkdown({ diffSummary, selectedPairs, remoteResults
     lines.push("");
     lines.push("Local preview only (0 network calls). Public pairs ready to query with `--send`:");
     for (const pair of selectedPairs) {
-      lines.push(`- npm:${pair.name}@${pair.fromVersion} -> npm:${pair.name}@${pair.toVersion}`);
+      const eco = pair.ecosystem ?? "npm";
+      lines.push(`- ${eco}:${pair.name}@${pair.fromVersion} -> ${eco}:${pair.name}@${pair.toVersion}`);
     }
     if (diffSummary && diffSummary.upgraded.length > selectedPairs.length) {
       lines.push(`- (+${diffSummary.upgraded.length - selectedPairs.length} additional upgrades omitted by max=${selectedPairs.length} cap)`);
@@ -431,57 +531,169 @@ export function renderReviewMarkdown({ diffSummary, selectedPairs, remoteResults
   }
 
   for (const item of remoteResults) {
+    const eco = item.pair.ecosystem ?? "npm";
     lines.push("");
     if (!item.res.ok) {
-      lines.push(`### npm:${item.pair.name} ${item.pair.fromVersion} -> ${item.pair.toVersion}`);
+      lines.push(`### ${eco}:${item.pair.name} ${item.pair.fromVersion} -> ${item.pair.toVersion}`);
       lines.push(`status: lookup failed (${item.res.error})`);
       lines.push(`rerun: \`${formatRerunCommand(item.pair)}\``);
       continue;
     }
     const s = item.res.structured;
-    const node = s.engines_node ?? {};
+    const rf = s.runtime_floor ?? (s.engines_node ? { field: "engines.node", ...s.engines_node } : { field: "runtime", status: "unknown" });
     const peers = Array.isArray(s.peer_changes) ? s.peer_changes : [];
+    const deps = Array.isArray(s.dependency_changes) ? s.dependency_changes : [];
     const osv = s.osv ?? {};
-    const peerSummary =
-      peers.length === 0
-        ? "no declared peer changes"
-        : peers
-            .slice(0, 3)
-            .map((p) => `${p.peer} (${p.kind}: ${p.from_range ?? "none"} -> ${p.to_range ?? "none"})`)
-            .join("; ");
-    lines.push(`### npm:${item.pair.name} ${item.pair.fromVersion} -> ${item.pair.toVersion}`);
-    lines.push(`- engines.node: ${node.status ?? "unknown"} (${node.from ?? "none"} -> ${node.to ?? "none"})`);
-    lines.push(`- peers: ${peerSummary}`);
-    lines.push(`- osv: ${osv.from_status ?? "UNCHECKED"} -> ${osv.to_status ?? "UNCHECKED"} | metadata_complete: ${String(s.metadata_complete)}`);
+    const gotchas = Array.isArray(s.matched_gotchas) ? s.matched_gotchas : [];
+    const releases = Array.isArray(s.releases_in_window) ? s.releases_in_window : [];
+
+    lines.push(`### ${eco}:${item.pair.name} ${item.pair.fromVersion} -> ${item.pair.toVersion}`);
+    lines.push(`- ${rf.field}: ${rf.status ?? "unknown"} (${rf.from ?? "none"} -> ${rf.to ?? "none"})`);
+    if (eco === "npm") {
+      const peerSummary =
+        peers.length === 0
+          ? "no declared peer changes"
+          : peers.slice(0, 3).map((p) => `${p.peer} (${p.kind}: ${p.from_range ?? "none"} -> ${p.to_range ?? "none"})`).join("; ");
+      lines.push(`- peers: ${peerSummary}`);
+    } else if (deps.length > 0) {
+      const depSummary = deps.slice(0, 3).map((d) => `${d.name} (${d.kind}: ${d.from_spec ?? "none"} -> ${d.to_spec ?? "none"})`).join("; ");
+      lines.push(`- deps: ${depSummary}`);
+    }
+    const osvExtras = [];
+    if (Array.isArray(osv.newly_introduced_ids) && osv.newly_introduced_ids.length > 0) osvExtras.push(`new: ${osv.newly_introduced_ids.slice(0, 2).join(", ")}`);
+    if (Array.isArray(osv.resolved_ids) && osv.resolved_ids.length > 0) osvExtras.push(`resolved: ${osv.resolved_ids.slice(0, 2).join(", ")}`);
+    lines.push(`- osv: ${osv.from_status ?? "UNCHECKED"} -> ${osv.to_status ?? "UNCHECKED"}${osvExtras.length > 0 ? ` (${osvExtras.join(" | ")})` : ""} | metadata_complete: ${String(s.metadata_complete)}`);
+    if (releases.length > 0) {
+      lines.push(`- breaking: ${releases.slice(0, 2).map((r) => `[v${r.version}] ${r.summary}`).join("; ")}`);
+    }
+    if (gotchas.length > 0) {
+      lines.push(`- gotchas: ${gotchas.slice(0, 2).map((g) => `[${g.slug}] ${g.title}`).join("; ")}`);
+    }
     lines.push(`- sources: ${s.sources?.from ?? ""} | ${s.sources?.to ?? ""}`);
     lines.push(`- rerun: \`${formatRerunCommand(item.pair)}\``);
   }
+
+  // Zero-noise viral coding-agent footer: appended ONLY when >= 1 attention signal is detected
+  const attentionSignals = extractAttentionSignals(remoteResults);
+  if (attentionSignals.length > 0) {
+    const first = attentionSignals[0];
+    const encodedPkg = encodeURIComponent(first.pair.name).replace(/%2F/gi, "/");
+    lines.push("");
+    lines.push("<details><summary>Verify or fix in 1 turn with Claude Code / Cursor / Codex (free, 0 keys)</summary>");
+    lines.push("");
+    lines.push("Connect once: `claude mcp add --transport http givagent https://givagent.io/mcp`");
+    lines.push(`Prompt: \`Check diff ${first.eco}:${first.pair.name}@${first.pair.fromVersion} -> ${first.pair.toVersion} and matching gotchas via GivAgent.\``);
+    lines.push(`Full receipt: https://givagent.io/pkg/${first.eco}/${encodedPkg}.md?utm_source=gh_pr_action`);
+    lines.push("</details>");
+  }
+
   return lines.join("\n");
+}
+
+export async function executeReviewWorkflow(config, deps = {}) {
+  const maxPairs = Math.min(MAX_REMOTE_PAIRS, Math.max(1, Number(config.maxPairs) || MAX_REMOTE_PAIRS));
+  const allowSet = normalizeAllowSet(config.allowPackages);
+  let diffSummary = null;
+  let candidatePairs = [];
+  let lockfilePath = config.lockfilePath ?? null;
+
+  if (config.pairArg) {
+    const parsedPair = parsePairSpec(config.pairArg);
+    const policy = evaluateAllowlistPolicy(parsedPair.name, allowSet, parsedPair.ecosystem);
+    if (!policy.allowed) {
+      throw new Error(
+        policy.reason === "scoped_requires_allowlist"
+          ? "Scoped package in --pair requires explicit consent via --allow <@scope/pkg>."
+          : "Package in --pair is excluded by --allow.",
+      );
+    }
+    candidatePairs = [parsedPair];
+  } else if (config.baseFile && config.headFile) {
+    const kind = detectLockfileKind(lockfilePath || config.headFile || config.baseFile) ?? "package-lock.json";
+    const baseLock = parseAnyLockfile(readBoundedLockfileFromDisk(config.baseFile), kind);
+    const headLock = parseAnyLockfile(readBoundedLockfileFromDisk(config.headFile), kind);
+    diffSummary = diffDirectLockfileVersions(baseLock, headLock, { allowPackages: config.allowPackages });
+    candidatePairs = diffSummary.upgraded;
+  } else if (config.baseRef && config.headRef) {
+    lockfilePath = lockfilePath || "package-lock.json";
+    const kind = detectLockfileKind(lockfilePath);
+    if (!kind) throw new Error(`Unsupported lockfile "${lockfilePath}". Supported: ${SUPPORTED_LOCKFILE_FILES.join(", ")}.`);
+    const baseLock = parseAnyLockfile(readGitFileAtRef(config.baseRef, lockfilePath), kind);
+    const headLock = parseAnyLockfile(readGitFileAtRef(config.headRef, lockfilePath), kind);
+    diffSummary = diffDirectLockfileVersions(baseLock, headLock, { allowPackages: config.allowPackages });
+    candidatePairs = diffSummary.upgraded;
+  } else {
+    throw new Error("Provide --base <ref> --head <ref>, --base-file <f1> --head-file <f2>, or --pair <eco>:<pkg>@<from>,<eco>:<pkg>@<to>.");
+  }
+
+  const selectedPairs = candidatePairs.slice(0, maxPairs);
+  const remoteResults = [];
+  const runCache = new Map();
+  let upstreamErrors = 0;
+
+  if (config.send && selectedPairs.length > 0) {
+    for (const pair of selectedPairs) {
+      const eco = pair.ecosystem ?? "npm";
+      const cacheKey = `${eco}:${pair.name}@${pair.fromVersion}->${pair.toVersion}`;
+      let res = runCache.get(cacheKey);
+      if (!res) {
+        res = await queryGivAgentVersionDiff(pair, { endpoint: config.endpoint, fetchFn: deps.fetchFn });
+        runCache.set(cacheKey, res);
+      }
+      if (!res.ok && res.upstreamError) upstreamErrors += 1;
+      remoteResults.push({ pair, res });
+    }
+  }
+
+  const mode = config.send ? "live" : "preview";
+  const attentionSignals = extractAttentionSignals(remoteResults);
+  const markdown = renderReviewMarkdown({ diffSummary, selectedPairs, remoteResults, mode });
+
+  if (config.sarifFile) {
+    const sarif = buildReviewSarif({ lockfilePath, attentionSignals });
+    writeFileSync(config.sarifFile, `${JSON.stringify(sarif, null, 2)}\n`, "utf8");
+  }
+
+  return {
+    mode,
+    diffSummary,
+    selectedPairs,
+    remoteResults,
+    attentionSignals,
+    riskCount: attentionSignals.length,
+    upstreamErrors,
+    markdown,
+  };
 }
 
 function printReviewHelp() {
   console.log(`Usage: givagent-mcp review [options]
 
-Local-first PR dependency review for npm package-lock.json v3 (direct deps only).
+Local-first PR dependency review for package-lock.json, pnpm-lock.yaml, uv.lock,
+requirements.txt, Cargo.lock, and go.mod (direct deps only).
 Default mode is local preview (0 network calls). Pass --send to query GivAgent read-only MCP
-for up to 3 public npm version pairs (private, workspace, alias, and non-npmjs deps are never sent).
+for up to ${MAX_REMOTE_PAIRS} public version pairs (private registries, workspaces, aliases, and unknown @scopes are never sent).
 
 Options:
-  --base <git-ref>         Base git ref/SHA (reads <ref>:package-lock.json)
-  --head <git-ref>         Head git ref/SHA (reads <ref>:package-lock.json)
-  --base-file <path>       Read base package-lock.json directly from disk
-  --head-file <path>       Read head package-lock.json directly from disk
-  --pair <from,to>         Review one exact pair: npm:<pkg>@<from>,npm:<pkg>@<to>
-  --allow <pkg1,pkg2>      Explicit allowlist (required to include @scoped packages)
-  --max <1..3>             Max public pairs to query sequentially (default 3, cap 3)
+  --lockfile <path>        Lockfile path or format hint (auto-detected from filename if omitted)
+  --base <git-ref>         Base git ref/SHA (reads <ref>:<lockfile>)
+  --head <git-ref>         Head git ref/SHA (reads <ref>:<lockfile>)
+  --base-file <path>       Read base lockfile directly from disk
+  --head-file <path>       Read head lockfile directly from disk
+  --pair <from,to>         Review one exact pair: <eco>:<pkg>@<from>,<eco>:<pkg>@<to>
+  --allow <pkg1,pkg2>      Explicit allowlist (required to include custom/private @scoped packages)
+  --max <1..5>             Max public pairs to query sequentially (default ${MAX_REMOTE_PAIRS}, cap ${MAX_REMOTE_PAIRS})
   --send                   Send approved public version pairs to /mcp/readonly
   --summary-file <path>    Append compact Markdown summary to a file (e.g. GitHub Job Summary)
+  --sarif-file <path>      Write SARIF 2.1.0 report for attention signals
+  --fail-on-risk           Exit 2 when attention signals (new CVEs, raised runtime floor, gotchas) are found
   --endpoint <url>         Override read-only MCP endpoint (default ${DEFAULT_READONLY_ENDPOINT})
   --json                   Output structured JSON
   --help, -h               Show review help`);
 }
 
 export async function runReviewCli(argv, deps = {}) {
+  let lockfilePath = null;
   let baseRef = null;
   let headRef = null;
   let baseFile = null;
@@ -491,7 +703,9 @@ export async function runReviewCli(argv, deps = {}) {
   let maxPairs = MAX_REMOTE_PAIRS;
   let send = false;
   let jsonOut = false;
+  let failOnRisk = false;
   let summaryFile = null;
+  let sarifFile = null;
   let endpoint = DEFAULT_READONLY_ENDPOINT;
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -499,6 +713,8 @@ export async function runReviewCli(argv, deps = {}) {
     if (a === "--help" || a === "-h") { printReviewHelp(); return 0; }
     if (a === "--send") { send = true; continue; }
     if (a === "--json") { jsonOut = true; continue; }
+    if (a === "--fail-on-risk") { failOnRisk = true; continue; }
+    if (a === "--lockfile") { lockfilePath = argv[++i] ?? ""; continue; }
     if (a === "--base") { baseRef = argv[++i] ?? ""; continue; }
     if (a === "--head") { headRef = argv[++i] ?? ""; continue; }
     if (a === "--base-file") { baseFile = argv[++i] ?? ""; continue; }
@@ -507,74 +723,55 @@ export async function runReviewCli(argv, deps = {}) {
     if (a === "--allow") { allowRaw = argv[++i] ?? ""; continue; }
     if (a === "--max") { maxPairs = Math.min(MAX_REMOTE_PAIRS, Math.max(1, Number(argv[++i]) || MAX_REMOTE_PAIRS)); continue; }
     if (a === "--summary-file") { summaryFile = argv[++i] ?? ""; continue; }
+    if (a === "--sarif-file") { sarifFile = argv[++i] ?? ""; continue; }
     if (a === "--endpoint") { endpoint = argv[++i] ?? DEFAULT_READONLY_ENDPOINT; continue; }
     console.error(`Unknown review option: ${a}. Run "givagent-mcp review --help".`);
     return 1;
   }
 
-  let diffSummary = null;
-  let candidatePairs = [];
-  const allowPackages = allowRaw ? allowRaw.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
-  const allowSet = normalizeAllowSet(allowPackages);
-
+  let outcome;
   try {
-    if (pairArg) {
-      const parsedPair = parsePairSpec(pairArg);
-      const policy = evaluateAllowlistPolicy(parsedPair.name, allowSet);
-      if (!policy.allowed) {
-        throw new Error(
-          policy.reason === "scoped_requires_allowlist"
-            ? "Scoped package in --pair requires explicit consent via --allow <@scope/pkg>."
-            : "Package in --pair is excluded by --allow.",
-        );
-      }
-      candidatePairs = [parsedPair];
-    } else if (baseFile && headFile) {
-      const baseLock = parseNpmLockfileV3(readBoundedLockfileFromDisk(baseFile));
-      const headLock = parseNpmLockfileV3(readBoundedLockfileFromDisk(headFile));
-      diffSummary = diffDirectLockfileVersions(baseLock, headLock, { allowPackages });
-      candidatePairs = diffSummary.upgraded;
-    } else if (baseRef && headRef) {
-      const baseLock = parseNpmLockfileV3(readGitFileAtRef(baseRef, "package-lock.json"));
-      const headLock = parseNpmLockfileV3(readGitFileAtRef(headRef, "package-lock.json"));
-      diffSummary = diffDirectLockfileVersions(baseLock, headLock, { allowPackages });
-      candidatePairs = diffSummary.upgraded;
-    } else {
-      console.error("Provide --base <ref> --head <ref>, --base-file <f1> --head-file <f2>, or --pair npm:<pkg>@<from>,npm:<pkg>@<to>.");
-      return 1;
-    }
+    outcome = await executeReviewWorkflow(
+      {
+        lockfilePath,
+        baseRef,
+        headRef,
+        baseFile,
+        headFile,
+        pairArg,
+        allowPackages: allowRaw ? allowRaw.split(",").map((s) => s.trim()).filter(Boolean) : undefined,
+        maxPairs,
+        send,
+        endpoint,
+        sarifFile,
+      },
+      deps,
+    );
   } catch (err) {
     console.error(`Review failed: ${err instanceof Error ? err.message : String(err)}`);
     return 1;
   }
 
-  const selectedPairs = candidatePairs.slice(0, maxPairs);
-  const remoteResults = [];
-  const runCache = new Map();
-
-  if (send && selectedPairs.length > 0) {
-    for (const pair of selectedPairs) {
-      const cacheKey = `${pair.name}@${pair.fromVersion}->${pair.toVersion}`;
-      let res = runCache.get(cacheKey);
-      if (!res) {
-        res = await queryGivAgentVersionDiff(pair, { endpoint, fetchFn: deps.fetchFn });
-        runCache.set(cacheKey, res);
-      }
-      remoteResults.push({ pair, res });
-    }
-  }
-
-  const mode = send ? "live" : "preview";
-  const markdown = renderReviewMarkdown({ diffSummary, selectedPairs, remoteResults, mode });
-
   if (summaryFile) {
-    appendFileSync(summaryFile, `${markdown}\n\n`, "utf8");
+    appendFileSync(summaryFile, `${outcome.markdown}\n\n`, "utf8");
   }
 
   if (jsonOut) {
-    console.log(JSON.stringify({ mode, diffSummary, selectedPairs, remoteResults }, null, 2));
+    console.log(
+      JSON.stringify(
+        {
+          mode: outcome.mode,
+          diffSummary: outcome.diffSummary,
+          selectedPairs: outcome.selectedPairs,
+          remoteResults: outcome.remoteResults,
+          riskCount: outcome.riskCount,
+        },
+        null,
+        2,
+      ),
+    );
   } else {
-    console.log(markdown);
+    console.log(outcome.markdown);
   }
-  return 0;
+  return failOnRisk && outcome.riskCount > 0 ? 2 : 0;
 }
