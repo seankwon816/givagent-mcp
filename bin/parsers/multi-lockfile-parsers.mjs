@@ -3,7 +3,7 @@
 // Cargo.lock (cargo), and go.mod (go). Enforces 2 MiB size cap and strict public-registry
 // filtering so private/workspace/path/git packages never leave the local machine.
 
-import { isVerifiedPublicNpmScope } from "./public-scopes.mjs";
+import { isVerifiedPublicGoModule, isVerifiedPublicNpmScope } from "./public-scopes.mjs";
 
 export const MAX_LOCKFILE_BYTES = 2 * 1024 * 1024;
 export const SUPPORTED_LOCKFILE_FILES = [
@@ -89,7 +89,113 @@ function isNonPublicNpmSpecifier(raw) {
   return /^(?:workspace:|link:|file:|portal:|patch:|git\+|git:|https?:|github:|gitlab:|bitbucket:|npm:)/i.test(raw);
 }
 
-// Parses pnpm-lock.yaml (v6 and v9) root importer direct dependencies/devDependencies.
+function isPublicNpmRegistryTarballUrl(rawUrl) {
+  const cleaned = unquoteScalar(String(rawUrl ?? "")).trim();
+  if (!cleaned) return false;
+  try {
+    const u = new URL(cleaned);
+    return (
+      u.protocol === "https:" &&
+      u.hostname.toLowerCase() === "registry.npmjs.org" &&
+      u.port === "" &&
+      u.username === "" &&
+      u.password === ""
+    );
+  } catch {
+    return false;
+  }
+}
+
+function parsePnpmPackageEntryKey(rawKey) {
+  let key = unquoteScalar(rawKey).trim();
+  if (key.startsWith("/")) key = key.slice(1);
+  const paren = key.indexOf("(");
+  if (paren >= 0) key = key.slice(0, paren).trim();
+  if (!key) return null;
+
+  if (key.startsWith("@")) {
+    const firstSlash = key.indexOf("/");
+    if (firstSlash <= 1) return null;
+    const atAfterScope = key.indexOf("@", firstSlash + 1);
+    if (atAfterScope > firstSlash + 1) {
+      return { name: key.slice(0, atAfterScope), version: key.slice(atAfterScope + 1) };
+    }
+    const secondSlash = key.indexOf("/", firstSlash + 1);
+    if (secondSlash > firstSlash + 1) {
+      return { name: key.slice(0, secondSlash), version: key.slice(secondSlash + 1) };
+    }
+    return null;
+  }
+
+  const atIdx = key.indexOf("@");
+  if (atIdx > 0) {
+    return { name: key.slice(0, atIdx), version: key.slice(atIdx + 1) };
+  }
+  const slashIdx = key.indexOf("/");
+  if (slashIdx > 0) {
+    return { name: key.slice(0, slashIdx), version: key.slice(slashIdx + 1) };
+  }
+  return null;
+}
+
+function collectNonPublicPnpmResolutions(lines) {
+  const nonPublicNames = new Set();
+  const nonPublicExact = new Set();
+  let inPackages = false;
+  let pkgIndent = -1;
+  let current = null;
+
+  const markNonPublic = () => {
+    if (!current) return;
+    nonPublicNames.add(current.name);
+    if (current.version) nonPublicExact.add(`${current.name}@${current.version}`);
+  };
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const indent = rawLine.length - rawLine.trimStart().length;
+
+    if (indent === 0) {
+      inPackages = trimmed === "packages:" || trimmed === "snapshots:";
+      pkgIndent = -1;
+      current = null;
+      continue;
+    }
+    if (!inPackages) continue;
+
+    if (pkgIndent === -1 || indent === pkgIndent) {
+      if (trimmed.endsWith(":")) {
+        pkgIndent = indent;
+        const rawKey = trimmed.slice(0, -1).trim();
+        current = parsePnpmPackageEntryKey(rawKey);
+        if (!current && /^(?:https?:|git\+|file:|link:)/i.test(unquoteScalar(rawKey))) {
+          current = null;
+        }
+      }
+      continue;
+    }
+
+    if (!current || indent <= pkgIndent) continue;
+
+    const tarballMatch = /\btarball\s*:\s*('[^']*'|"[^"]*"|[^,}\s]+)/i.exec(trimmed);
+    if (tarballMatch) {
+      if (!isPublicNpmRegistryTarballUrl(tarballMatch[1])) {
+        markNonPublic();
+      }
+    }
+    if (
+      /\b(?:directory|repo|commit)\s*:/i.test(trimmed) ||
+      /\btype\s*:\s*['"]?(?:git|directory)['"]?(?:[\s,}]|$)/i.test(trimmed)
+    ) {
+      markNonPublic();
+    }
+  }
+
+  return { nonPublicNames, nonPublicExact };
+}
+
+// Parses pnpm-lock.yaml (v6 and v9) across root and sub-workspace importers.
 export function parsePnpmLockfile(rawText, options = {}) {
   assertByteCap(rawText, "pnpm-lock.yaml", options.maxBytes);
   const lines = rawText.replace(/\r\n/g, "\n").split("\n");
@@ -97,11 +203,14 @@ export function parsePnpmLockfile(rawText, options = {}) {
     throw new Error("Invalid pnpm-lock.yaml: missing lockfileVersion header.");
   }
 
+  const { nonPublicNames, nonPublicExact } = collectNonPublicPnpmResolutions(lines);
   const directDeclared = new Map();
   const directInstalled = new Map();
+  const majorsByPackage = new Map();
+  const allPublicRegistryByPackage = new Map();
   let inImporters = false;
-  let inRootImporter = false;
-  let rootIndent = -1;
+  let inImporter = false;
+  let importerIndent = -1;
   let sectionIndent = -1;
   let depIndent = -1;
   let currentPkg = null;
@@ -117,18 +226,33 @@ export function parsePnpmLockfile(rawText, options = {}) {
     currentSpec = null;
     currentVer = null;
 
-    directDeclared.set(name, spec || verRaw);
+    const strippedVer = stripPnpmPeerSuffix(verRaw);
     const isScoped = name.startsWith("@");
+    const hasPrivateTarball =
+      nonPublicNames.has(name) || (strippedVer ? nonPublicExact.has(`${name}@${strippedVer}`) : false);
     const isNonPublic =
+      hasPrivateTarball ||
       isNonPublicNpmSpecifier(spec) ||
-      isNonPublicNpmSpecifier(verRaw) ||
-      verRaw.includes("/") ||
+      isNonPublicNpmSpecifier(strippedVer) ||
+      strippedVer.includes("/") ||
       !VALID_NPM_NAME_RE.test(name);
-    const cleanedVer = isNonPublic ? "" : stripPnpmPeerSuffix(verRaw);
+    const cleanedVer = isNonPublic ? "" : strippedVer;
     const sem = cleanedVer ? parseStableVersion(cleanedVer, "npm") : null;
     const isPublicRegistry = !isNonPublic;
     const scopeAllowed = !isScoped || isVerifiedPublicNpmScope(name);
-    directInstalled.set(name, {
+
+    const prevAllPub = allPublicRegistryByPackage.get(name);
+    allPublicRegistryByPackage.set(name, prevAllPub === undefined ? isPublicRegistry : prevAllPub && isPublicRegistry);
+    if (sem) {
+      let set = majorsByPackage.get(name);
+      if (!set) {
+        set = new Set();
+        majorsByPackage.set(name, set);
+      }
+      set.add(sem.major);
+    }
+
+    const entry = {
       ecosystem: "npm",
       name,
       declaredSpec: spec || null,
@@ -148,7 +272,25 @@ export function parsePnpmLockfile(rawText, options = {}) {
           : !sem
             ? "prerelease_or_non_semver"
             : null,
-    });
+    };
+
+    const existing = directInstalled.get(name);
+    if (!existing) {
+      directDeclared.set(name, spec || verRaw);
+      directInstalled.set(name, entry);
+      return;
+    }
+    // If any workspace importer uses a non-public resolution for this package, keep it blocked.
+    if (!entry.isPublicRegistry) {
+      directDeclared.set(name, spec || verRaw);
+      directInstalled.set(name, entry);
+      return;
+    }
+    if (!existing.isPublicRegistry) return;
+    if (entry.stableSemver && (!existing.stableSemver || compareStableVersion(entry.stableSemver, existing.stableSemver) > 0)) {
+      directDeclared.set(name, spec || verRaw);
+      directInstalled.set(name, entry);
+    }
   };
 
   for (const rawLine of lines) {
@@ -159,13 +301,13 @@ export function parsePnpmLockfile(rawText, options = {}) {
     if (indent === 0) {
       flushPkg();
       inImporters = trimmed === "importers:";
-      inRootImporter = false;
-      rootIndent = -1;
+      inImporter = false;
+      importerIndent = -1;
       sectionIndent = -1;
       depIndent = -1;
       // Legacy pnpm v6 single-project root dependencies directly at top level
       if (trimmed === "dependencies:" || trimmed === "devDependencies:") {
-        inRootImporter = true;
+        inImporter = true;
         sectionIndent = 0;
         depIndent = -1;
       }
@@ -173,22 +315,21 @@ export function parsePnpmLockfile(rawText, options = {}) {
     }
 
     if (inImporters) {
-      if (rootIndent === -1 || indent <= rootIndent) {
+      if (importerIndent === -1 || indent <= importerIndent) {
         flushPkg();
-        const key = unquoteScalar(trimmed.replace(/:$/, ""));
-        if (key === "." && trimmed.endsWith(":")) {
-          inRootImporter = true;
-          rootIndent = indent;
+        if (trimmed.endsWith(":")) {
+          inImporter = true;
+          importerIndent = indent;
           sectionIndent = -1;
           depIndent = -1;
         } else {
-          inRootImporter = false;
+          inImporter = false;
         }
         continue;
       }
     }
 
-    if (!inRootImporter) continue;
+    if (!inImporter) continue;
 
     if (sectionIndent === -1 || indent <= sectionIndent) {
       if (trimmed === "dependencies:" || trimmed === "devDependencies:") {
@@ -216,7 +357,6 @@ export function parsePnpmLockfile(rawText, options = {}) {
       depIndent = indent;
       currentPkg = pkgKey;
       if (inlineVal) {
-        // Inline format (e.g. v6): pkg: 1.2.3 or pkg: '1.2.3(react@18)'
         currentSpec = unquoteScalar(inlineVal);
         currentVer = unquoteScalar(inlineVal);
         flushPkg();
@@ -236,6 +376,19 @@ export function parsePnpmLockfile(rawText, options = {}) {
   }
   flushPkg();
 
+  const multiMajorPackages = [];
+  for (const [name, majors] of majorsByPackage.entries()) {
+    if (majors.size > 1 && directDeclared.has(name)) {
+      multiMajorPackages.push({
+        name,
+        majors: [...majors].sort((a, b) => a - b),
+        isScoped: name.startsWith("@"),
+        allPublicRegistry: allPublicRegistryByPackage.get(name) === true,
+      });
+    }
+  }
+  multiMajorPackages.sort((a, b) => a.name.localeCompare(b.name));
+
   return {
     ecosystem: "npm",
     lockfileKind: "pnpm-lock.yaml",
@@ -243,8 +396,43 @@ export function parsePnpmLockfile(rawText, options = {}) {
     directCount: directDeclared.size,
     directDeclared,
     directInstalled,
-    multiMajorPackages: [],
+    multiMajorPackages,
   };
+}
+
+// Bracket-depth-aware TOML array extractor so nested arrays like extra = ["dev"]
+// do not prematurely terminate dependencies = [ ... ].
+function extractTomlArrayBody(block, fieldName) {
+  const startRe = new RegExp(`^\\s*${fieldName}\\s*=\\s*\\[`, "m");
+  const m = startRe.exec(block);
+  if (!m) return null;
+  let i = m.index + m[0].length;
+  let depth = 1;
+  let quote = null;
+  let escaped = false;
+  const start = i;
+  for (; i < block.length; i += 1) {
+    const ch = block[i];
+    if (quote) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\" && quote === '"') {
+        escaped = true;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "[") {
+      depth += 1;
+    } else if (ch === "]") {
+      depth -= 1;
+      if (depth === 0) return block.slice(start, i);
+    }
+  }
+  return null;
 }
 
 // Parses Python uv.lock (TOML [[package]] blocks). Restricts to public pypi.org/simple registry.
@@ -270,11 +458,11 @@ export function parseUvLockfile(rawText, options = {}) {
 
     const isRootVirtual = /\b(?:virtual|editable)\s*=/.test(srcInner);
     if (isRootVirtual) {
-      const depBlockMatch = /^\s*dependencies\s*=\s*\[([\s\S]*?)\]/m.exec(block);
-      if (depBlockMatch) {
-        const re = /name\s*=\s*["']([^"']+)["']/g;
+      const depBody = extractTomlArrayBody(block, "dependencies");
+      if (depBody) {
+        const re = /\bname\s*=\s*["']([^"']+)["']/g;
         let m;
-        while ((m = re.exec(depBlockMatch[1])) !== null) {
+        while ((m = re.exec(depBody)) !== null) {
           rootDirectNames.add(normalizePypiName(m[1]));
         }
       }
@@ -282,10 +470,8 @@ export function parseUvLockfile(rawText, options = {}) {
     }
 
     const regMatch = /registry\s*=\s*["']([^"']+)["']/.exec(srcInner);
-    const regUrl = regMatch ? regMatch[1].trim().toLowerCase() : "";
-    const isPublicPypi =
-      VALID_PYPI_NAME_RE.test(normName) &&
-      (regUrl === "https://pypi.org/simple" || regUrl === "https://pypi.org/simple/");
+    const regUrl = regMatch ? regMatch[1].trim() : "";
+    const isPublicPypi = VALID_PYPI_NAME_RE.test(normName) && isStrictPublicPypiSimpleUrl(regUrl);
     const sem = ver ? parseStableVersion(ver, "pypi") : null;
 
     allPkgs.set(normName, {
@@ -322,11 +508,94 @@ export function parseUvLockfile(rawText, options = {}) {
   };
 }
 
+function isStrictPublicPypiSimpleUrl(rawUrl) {
+  const cleaned = unquoteScalar(String(rawUrl ?? "")).trim();
+  if (!cleaned) return false;
+  try {
+    const u = new URL(cleaned);
+    return (
+      u.protocol === "https:" &&
+      u.hostname.toLowerCase() === "pypi.org" &&
+      u.port === "" &&
+      u.username === "" &&
+      u.password === "" &&
+      /^\/simple\/?$/i.test(u.pathname) &&
+      u.search === "" &&
+      u.hash === ""
+    );
+  } catch {
+    return false;
+  }
+}
+
+function tokenizeShellWords(line) {
+  const tokens = [];
+  let cur = "";
+  let quote = null;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (cur) {
+        tokens.push(cur);
+        cur = "";
+      }
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur) tokens.push(cur);
+  return tokens;
+}
+
+function hasNonPublicPipIndexOptions(lines) {
+  for (const rawLine of lines) {
+    const code = rawLine.split("#")[0]?.trim() ?? "";
+    if (!code) continue;
+    const tokens = tokenizeShellWords(code);
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      const lower = tok.toLowerCase();
+      if (
+        lower === "-f" ||
+        lower === "--find-links" ||
+        lower.startsWith("--find-links=") ||
+        (lower.startsWith("-f") && tok.length > 2)
+      ) {
+        return true;
+      }
+      if (lower === "-i" || lower === "--index-url" || lower === "--extra-index-url") {
+        const nextVal = tokens[i + 1] ?? "";
+        i += 1;
+        if (!isStrictPublicPypiSimpleUrl(nextVal)) return true;
+        continue;
+      }
+      if (lower.startsWith("--index-url=") || lower.startsWith("--extra-index-url=")) {
+        const val = tok.slice(tok.indexOf("=") + 1);
+        if (!isStrictPublicPypiSimpleUrl(val)) return true;
+        continue;
+      }
+      if (lower.startsWith("-i") && tok.length > 2 && !lower.startsWith("-i-")) {
+        const rawVal = tok.startsWith("-i=") || tok.startsWith("-I=") ? tok.slice(3) : tok.slice(2);
+        if (!isStrictPublicPypiSimpleUrl(rawVal)) return true;
+      }
+    }
+  }
+  return false;
+}
+
 // Parses pinned requirements.txt (exact pkg==x.y.z entries only; skips custom indexes/VCS/local paths).
 export function parseRequirementsTxt(rawText, options = {}) {
   assertByteCap(rawText, "requirements.txt", options.maxBytes);
-  const lines = rawText.replace(/\r\n/g, "\n").split("\n");
-  const hasCustomIndex = lines.some((l) => /^\s*(?:-i|--index-url|--extra-index-url)\s+/i.test(l) && !/pypi\.org\/simple/i.test(l));
+  const joined = rawText.replace(/\r\n/g, "\n").replace(/\\\n/g, " ");
+  const lines = joined.split("\n");
+  const hasCustomIndex = hasNonPublicPipIndexOptions(lines);
 
   const directDeclared = new Map();
   const directInstalled = new Map();
@@ -396,8 +665,9 @@ export function parseCargoLockfile(rawText, options = {}) {
     throw new Error("Invalid Cargo.lock: no [[package]] entries found.");
   }
 
-  const allCrates = new Map();
-  const rootDeps = new Set();
+  const allCratesByName = new Map();
+  const rootDeps = [];
+  let totalPackages = 0;
 
   for (const block of blocks) {
     const nameMatch = /^\s*name\s*=\s*"([^"]+)"/m.exec(block);
@@ -409,61 +679,119 @@ export function parseCargoLockfile(rawText, options = {}) {
     const ver = verMatch[1].trim();
     const src = srcMatch ? srcMatch[1].trim() : "";
 
-    // Workspace/root package has no source field; extract its direct dependencies
+    // Workspace/root package has no source field; extract its direct dependencies (including optional pinned version)
     if (!src) {
-      const depsBlock = /^\s*dependencies\s*=\s*\[([\s\S]*?)\]/m.exec(block);
-      if (depsBlock) {
-        const re = /"([a-zA-Z0-9_-]+)(?:\s+[^"]*)?"/g;
+      const depsBody = extractTomlArrayBody(block, "dependencies");
+      if (depsBody) {
+        const re = /"([a-zA-Z0-9_-]+)(?:\s+([^\s"]+))?(?:\s+[^"]*)?"/g;
         let m;
-        while ((m = re.exec(depsBlock[1])) !== null) {
-          rootDeps.add(m[1].toLowerCase());
+        while ((m = re.exec(depsBody)) !== null) {
+          rootDeps.push({ name: m[1].toLowerCase(), version: m[2] ? m[2].trim() : null });
         }
       }
       continue;
     }
 
+    totalPackages += 1;
     const isCratesIo =
       VALID_CARGO_NAME_RE.test(name) &&
       (src === "registry+https://github.com/rust-lang/crates.io-index" ||
         src === "sparse+https://index.crates.io/");
     const sem = parseStableVersion(ver, "cargo");
-    if (!allCrates.has(name)) {
-      allCrates.set(name, {
-        ecosystem: "cargo",
-        name,
-        declaredSpec: ver,
-        version: ver,
-        stableSemver: sem,
-        isScoped: false,
-        isPublicRegistry: isCratesIo,
-        isPublic: isCratesIo,
-        excludedReason: !isCratesIo ? "non_public_registry" : !sem ? "prerelease_or_non_semver" : null,
-      });
-    }
+    const entry = {
+      ecosystem: "cargo",
+      name,
+      declaredSpec: ver,
+      version: ver,
+      stableSemver: sem,
+      isScoped: false,
+      isPublicRegistry: isCratesIo,
+      isPublic: isCratesIo,
+      excludedReason: !isCratesIo ? "non_public_registry" : !sem ? "prerelease_or_non_semver" : null,
+    };
+    const list = allCratesByName.get(name) ?? [];
+    list.push(entry);
+    allCratesByName.set(name, list);
   }
+
+  const pickBestEntry = (candidates, pinnedVersion) => {
+    if (!candidates || candidates.length === 0) return null;
+    if (pinnedVersion) {
+      const exact = candidates.find((c) => c.version === pinnedVersion);
+      if (exact) return exact;
+    }
+    let best = candidates[0];
+    for (let i = 1; i < candidates.length; i += 1) {
+      const cur = candidates[i];
+      if (!cur.isPublicRegistry && best.isPublicRegistry) continue;
+      if (cur.stableSemver && (!best.stableSemver || compareStableVersion(cur.stableSemver, best.stableSemver) > 0)) {
+        best = cur;
+      }
+    }
+    return best;
+  };
 
   const directDeclared = new Map();
   const directInstalled = new Map();
-  const names = rootDeps.size > 0 ? [...rootDeps] : [...allCrates.keys()];
-  for (const name of names) {
-    const entry = allCrates.get(name);
+  const targets =
+    rootDeps.length > 0
+      ? rootDeps
+      : [...allCratesByName.keys()].map((name) => ({ name, version: null }));
+
+  for (const dep of targets) {
+    const candidates = allCratesByName.get(dep.name);
+    const entry = pickBestEntry(candidates, dep.version);
     if (!entry) continue;
-    directDeclared.set(name, entry.version ?? "");
-    directInstalled.set(name, entry);
+    const existing = directInstalled.get(dep.name);
+    if (!existing) {
+      directDeclared.set(dep.name, entry.version ?? "");
+      directInstalled.set(dep.name, entry);
+    } else if (
+      entry.isPublicRegistry &&
+      entry.stableSemver &&
+      (!existing.stableSemver || compareStableVersion(entry.stableSemver, existing.stableSemver) > 0)
+    ) {
+      directDeclared.set(dep.name, entry.version ?? "");
+      directInstalled.set(dep.name, entry);
+    } else if (!entry.isPublicRegistry) {
+      directDeclared.set(dep.name, entry.version ?? "");
+      directInstalled.set(dep.name, entry);
+    }
   }
+
+  const multiMajorPackages = [];
+  for (const [name, list] of allCratesByName.entries()) {
+    if (!directDeclared.has(name) || list.length < 2) continue;
+    const majors = new Set();
+    let allPub = true;
+    for (const item of list) {
+      if (!item.isPublicRegistry) allPub = false;
+      if (item.stableSemver) majors.add(item.stableSemver.major);
+    }
+    if (majors.size > 1) {
+      multiMajorPackages.push({
+        name,
+        majors: [...majors].sort((a, b) => a - b),
+        isScoped: false,
+        allPublicRegistry: allPub,
+      });
+    }
+  }
+  multiMajorPackages.sort((a, b) => a.name.localeCompare(b.name));
 
   return {
     ecosystem: "cargo",
     lockfileKind: "Cargo.lock",
-    packageEntryCount: allCrates.size,
+    packageEntryCount: totalPackages,
     directCount: directDeclared.size,
     directDeclared,
     directInstalled,
-    multiMajorPackages: [],
+    multiMajorPackages,
   };
 }
 
 // Parses Go go.mod direct require lines (excludes // indirect and any module overridden by replace).
+// Uses strict public Go module allowlist so private github.com/<company>/<repo> paths never leak.
 export function parseGoModFile(rawText, options = {}) {
   assertByteCap(rawText, "go.mod", options.maxBytes);
   const lines = rawText.replace(/\r\n/g, "\n").split("\n");
@@ -475,6 +803,11 @@ export function parseGoModFile(rawText, options = {}) {
   const rawRequires = [];
   let mode = "none";
 
+  const addReplaceLine = (lineBody) => {
+    const mod = lineBody.trim().split(/\s+/)[0];
+    if (mod && mod !== "=>" && mod !== ")") replaced.add(mod);
+  };
+
   for (const rawLine of lines) {
     const idx = rawLine.indexOf("//");
     const code = (idx >= 0 ? rawLine.slice(0, idx) : rawLine).trim();
@@ -483,26 +816,58 @@ export function parseGoModFile(rawText, options = {}) {
 
     if (mode !== "none") {
       if (code === ")") { mode = "none"; continue; }
-      if (mode === "require" && !comment.includes("indirect")) {
-        const parts = code.split(/\s+/).filter(Boolean);
-        if (parts.length >= 2) rawRequires.push([parts[0], parts[1]]);
-      } else if (mode === "replace") {
-        const mod = code.split(/\s+/)[0];
-        if (mod) replaced.add(mod);
+      const closing = code.endsWith(")");
+      const inner = closing ? code.slice(0, -1).trim() : code;
+      if (inner) {
+        if (mode === "require" && !comment.includes("indirect")) {
+          const parts = inner.split(/\s+/).filter(Boolean);
+          if (parts.length >= 2) rawRequires.push([parts[0], parts[1]]);
+        } else if (mode === "replace") {
+          addReplaceLine(inner);
+        }
+      }
+      if (closing) mode = "none";
+      continue;
+    }
+
+    const reqBlockMatch = /^require\s*\((.*)$/.exec(code);
+    if (reqBlockMatch) {
+      const rest = reqBlockMatch[1].trim();
+      if (rest.endsWith(")")) {
+        const inner = rest.slice(0, -1).trim();
+        if (inner && !comment.includes("indirect")) {
+          const parts = inner.split(/\s+/).filter(Boolean);
+          if (parts.length >= 2) rawRequires.push([parts[0], parts[1]]);
+        }
+      } else {
+        mode = "require";
+        if (rest && !comment.includes("indirect")) {
+          const parts = rest.split(/\s+/).filter(Boolean);
+          if (parts.length >= 2) rawRequires.push([parts[0], parts[1]]);
+        }
       }
       continue;
     }
 
-    if (code.startsWith("require (")) { mode = "require"; continue; }
-    if (code.startsWith("replace (")) { mode = "replace"; continue; }
-    if (code.startsWith("require ") && !comment.includes("indirect")) {
-      const parts = code.slice("require ".length).trim().split(/\s+/).filter(Boolean);
+    const repBlockMatch = /^replace\s*\((.*)$/.exec(code);
+    if (repBlockMatch) {
+      const rest = repBlockMatch[1].trim();
+      if (rest.endsWith(")")) {
+        addReplaceLine(rest.slice(0, -1));
+      } else {
+        mode = "replace";
+        if (rest) addReplaceLine(rest);
+      }
+      continue;
+    }
+
+    if (/^require\s+/.test(code) && !comment.includes("indirect")) {
+      const parts = code.replace(/^require\s+/, "").trim().split(/\s+/).filter(Boolean);
       if (parts.length >= 2) rawRequires.push([parts[0], parts[1]]);
       continue;
     }
-    if (code.startsWith("replace ")) {
-      const mod = code.slice("replace ".length).trim().split(/\s+/)[0];
-      if (mod) replaced.add(mod);
+    if (/^replace\s+/.test(code)) {
+      addReplaceLine(code.replace(/^replace\s+/, ""));
     }
   }
 
@@ -510,7 +875,8 @@ export function parseGoModFile(rawText, options = {}) {
   const directInstalled = new Map();
   for (const [mod, ver] of rawRequires) {
     const isReplaced = replaced.has(mod);
-    const isPublicMod = !isReplaced && VALID_GO_MOD_RE.test(mod) && /^(?:github\.com|golang\.org|google\.golang\.org|gopkg\.in|go\.uber\.org|k8s\.io|sigs\.k8s\.io)\//i.test(mod);
+    const isValidMod = !isReplaced && VALID_GO_MOD_RE.test(mod);
+    const isVerifiedPublic = isValidMod && isVerifiedPublicGoModule(mod);
     const sem = parseStableVersion(ver, "go");
     directDeclared.set(mod, ver);
     directInstalled.set(mod, {
@@ -520,9 +886,17 @@ export function parseGoModFile(rawText, options = {}) {
       version: ver,
       stableSemver: sem,
       isScoped: false,
-      isPublicRegistry: isPublicMod,
-      isPublic: isPublicMod,
-      excludedReason: isReplaced ? "go_replace_local" : !isPublicMod ? "non_public_registry" : !sem ? "prerelease_or_non_semver" : null,
+      isPublicRegistry: isValidMod,
+      isPublic: isVerifiedPublic,
+      excludedReason: isReplaced
+        ? "go_replace_local"
+        : !isValidMod
+          ? "non_public_registry"
+          : !isVerifiedPublic
+            ? "go_module_requires_allowlist"
+            : !sem
+              ? "prerelease_or_non_semver"
+              : null,
     });
   }
 

@@ -1,10 +1,13 @@
 // Zero-dependency Node 20 GitHub Action entrypoint for uses: seankwon816/givagent-mcp@v5.
 // Auto-detects changed lockfiles (package-lock.json, pnpm-lock.yaml, uv.lock, requirements.txt,
-// Cargo.lock, go.mod), queries /mcp/readonly only for approved public upgrades (0 calls on clean PRs),
-// writes GitHub Job Summary, optional SARIF 2.1.0, and optional single sticky PR comment.
+// Cargo.lock, go.mod), fetches missing shallow commits when needed, queries /mcp/readonly only
+// for approved public upgrades (0 calls on clean PRs), writes GitHub Job Summary, optional
+// SARIF 2.1.0, and optional single sticky PR comment.
 
 import { execFileSync } from "node:child_process";
-import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, realpathSync } from "node:fs";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   DEFAULT_READONLY_ENDPOINT,
   executeReviewWorkflow,
@@ -13,6 +16,7 @@ import {
 } from "./lockfile-review.mjs";
 
 const STICKY_MARKER = "<!-- givagent-pr-dependency-review -->";
+const SAFE_GIT_REF_RE = /^[a-zA-Z0-9._/~^-]{1,120}$/;
 
 function envInput(name, fallback = "") {
   const key = `INPUT_${name.toUpperCase()}`;
@@ -42,9 +46,32 @@ function readPullRequestContext() {
   }
 }
 
-function detectChangedLockfile(baseRef, headRef) {
+export function ensureGitRefAvailable(ref, execFn = execFileSync) {
+  if (!ref || !SAFE_GIT_REF_RE.test(ref) || ref.startsWith("-")) return false;
   try {
-    const out = execFileSync("git", ["diff", "--name-only", baseRef, headRef], {
+    execFn("git", ["cat-file", "-e", `${ref}^{commit}`], { stdio: ["ignore", "ignore", "ignore"] });
+    return true;
+  } catch {
+    // Shallow clone (actions/checkout default fetch-depth: 1) may miss base/head SHA.
+  }
+  const fetchTarget = ref.startsWith("origin/") ? ref.slice("origin/".length) : ref;
+  if (!fetchTarget || fetchTarget.startsWith("-") || fetchTarget.includes("~") || fetchTarget.includes("^")) {
+    return false;
+  }
+  try {
+    execFn("git", ["fetch", "--no-tags", "--depth=1", "origin", fetchTarget], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    execFn("git", ["cat-file", "-e", `${ref}^{commit}`], { stdio: ["ignore", "ignore", "ignore"] });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function detectChangedLockfile(baseRef, headRef, execFn = execFileSync) {
+  try {
+    const out = execFn("git", ["diff", "--name-only", baseRef, headRef], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -71,7 +98,7 @@ async function upsertStickyPrComment({ token, repoFullName, prNumber, markdown, 
   const headers = {
     Authorization: `Bearer ${token}`,
     Accept: "application/vnd.github+json",
-    "User-Agent": "givagent-mcp-action/5.4.0",
+    "User-Agent": "givagent-mcp-action/5.4.1",
     "X-GitHub-Api-Version": "2022-11-28",
   };
   const body = `${STICKY_MARKER}\n${markdown}`;
@@ -107,12 +134,25 @@ function writeGithubOutputs(outputs) {
   appendFileSync(outPath, `${lines.join("\n")}\n`, "utf8");
 }
 
+function appendStepSummary(markdown) {
+  const summaryPath = process.env.GITHUB_STEP_SUMMARY;
+  if (summaryPath) {
+    appendFileSync(summaryPath, `${markdown}\n\n`, "utf8");
+  }
+}
+
 export async function runGithubAction(deps = {}) {
+  const execFn = deps.execFn ?? execFileSync;
   const prCtx = readPullRequestContext();
   const baseRef = envInput("base_ref", prCtx?.baseSha || (process.env.GITHUB_BASE_REF ? `origin/${process.env.GITHUB_BASE_REF}` : "HEAD~1"));
   const headRef = envInput("head_ref", prCtx?.headSha || "HEAD");
+
+  // Ensure both refs exist locally when actions/checkout ran with default fetch-depth: 1
+  ensureGitRefAvailable(baseRef, execFn);
+  ensureGitRefAvailable(headRef, execFn);
+
   const explicitLockfile = envInput("lockfile", "");
-  const lockfilePath = explicitLockfile || detectChangedLockfile(baseRef, headRef);
+  const lockfilePath = explicitLockfile || detectChangedLockfile(baseRef, headRef, execFn);
   const allowRaw = envInput("allow_packages", "");
   const maxPairs = Math.min(MAX_REMOTE_PAIRS, Math.max(1, Number(envInput("max_pairs", String(MAX_REMOTE_PAIRS))) || MAX_REMOTE_PAIRS));
   const postPrComment = isTruthy(envInput("post_pr_comment", "false"));
@@ -125,7 +165,7 @@ export async function runGithubAction(deps = {}) {
 
   if (!lockfilePath) {
     console.log("GivAgent PR Review: no supported lockfile changed. 0 network calls made.");
-    writeGithubOutputs({ upgraded_count: 0, risk_count: 0 });
+    writeGithubOutputs({ upgraded_count: 0, risk_count: 0, failed_lookups: 0, review_status: "clean" });
     return 0;
   }
 
@@ -144,14 +184,13 @@ export async function runGithubAction(deps = {}) {
       deps,
     );
 
-    const summaryPath = process.env.GITHUB_STEP_SUMMARY;
-    if (summaryPath) {
-      appendFileSync(summaryPath, `${outcome.markdown}\n\n`, "utf8");
-    }
+    appendStepSummary(outcome.markdown);
     console.log(outcome.markdown);
     writeGithubOutputs({
       upgraded_count: outcome.selectedPairs.length,
       risk_count: outcome.riskCount,
+      failed_lookups: outcome.failedLookups,
+      review_status: outcome.failedLookups > 0 ? "incomplete" : "ok",
     });
 
     if (postPrComment && prCtx?.number && prCtx?.repoFullName && (outcome.riskCount > 0 || commentOnClean)) {
@@ -166,17 +205,39 @@ export async function runGithubAction(deps = {}) {
     }
 
     if (failOnRisk && outcome.riskCount > 0) return 2;
-    if (!softWarn && outcome.upstreamErrors > 0) return 1;
+    if (failOnRisk && outcome.failedLookups > 0) {
+      console.warn(`GivAgent PR Review failed ${outcome.failedLookups} lookup(s) with fail_on_risk=true.`);
+      return 1;
+    }
+    if (!softWarn && (outcome.upstreamErrors > 0 || outcome.failedLookups > 0)) return 1;
     return 0;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    console.warn(`GivAgent PR Review soft-warn: ${msg}`);
-    writeGithubOutputs({ upgraded_count: 0, risk_count: 0 });
-    return softWarn ? 0 : 1;
+    const notice = [
+      "## GivAgent PR Dependency Review (Review could not run)",
+      "",
+      `Warning: ${msg}`,
+      "",
+      "If your workflow uses a shallow checkout and origin cannot be fetched, pass `fetch-depth: 0` to `actions/checkout@v4`.",
+    ].join("\n");
+    appendStepSummary(notice);
+    console.warn(`GivAgent PR Review could not run: ${msg}`);
+    writeGithubOutputs({ upgraded_count: 0, risk_count: 0, failed_lookups: 0, review_status: "error" });
+    if (failOnRisk || !softWarn) return 1;
+    return 0;
   }
 }
 
-// Run when invoked directly by GitHub Actions Node 20 runner
-if (import.meta.url === `file://${process.argv[1]}`) {
+// Run when invoked directly by GitHub Actions Node 20 runner (safe for spaces and symlinks)
+function isDirectEntrypoint() {
+  if (!process.argv[1]) return false;
+  try {
+    return import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
+  } catch {
+    return import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+  }
+}
+
+if (isDirectEntrypoint()) {
   process.exit(await runGithubAction());
 }

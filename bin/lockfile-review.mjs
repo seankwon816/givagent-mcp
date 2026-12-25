@@ -17,7 +17,7 @@ import {
   parseUvLockfile,
   SUPPORTED_LOCKFILE_FILES,
 } from "./parsers/multi-lockfile-parsers.mjs";
-import { isVerifiedPublicNpmScope } from "./parsers/public-scopes.mjs";
+import { isVerifiedPublicGoModule, isVerifiedPublicNpmScope } from "./parsers/public-scopes.mjs";
 
 export { detectLockfileKind, MAX_LOCKFILE_BYTES, SUPPORTED_LOCKFILE_FILES };
 
@@ -77,6 +77,13 @@ function evaluateAllowlistPolicy(name, allowSet, ecosystem = "npm") {
     const allowedByExplicit = Boolean(allowSet && allowSet.has(lower));
     if (!allowedByVerifiedOss && !allowedByExplicit) {
       return { allowed: false, reason: "scoped_requires_allowlist" };
+    }
+  }
+  if (ecosystem === "go") {
+    const allowedByVerifiedOss = isVerifiedPublicGoModule(name) && !allowSet;
+    const allowedByExplicit = Boolean(allowSet && allowSet.has(lower));
+    if (!allowedByVerifiedOss && !allowedByExplicit) {
+      return { allowed: false, reason: "go_module_requires_allowlist" };
     }
   }
   if (allowSet && !allowSet.has(lower)) {
@@ -388,7 +395,9 @@ function readGitFileAtRef(ref, relPath) {
 
 function formatRerunCommand(pair) {
   const eco = pair.ecosystem ?? "npm";
-  const needsAllow = eco === "npm" && isScopedNpmName(pair.name) && !isVerifiedPublicNpmScope(pair.name);
+  const needsAllow =
+    (eco === "npm" && isScopedNpmName(pair.name) && !isVerifiedPublicNpmScope(pair.name)) ||
+    (eco === "go" && !isVerifiedPublicGoModule(pair.name));
   const allowPart = needsAllow ? ` --allow ${pair.name}` : "";
   return `npx givagent-mcp review --pair ${eco}:${pair.name}@${pair.fromVersion},${eco}:${pair.name}@${pair.toVersion}${allowPart} --send`;
 }
@@ -404,7 +413,7 @@ export async function queryGivAgentVersionDiff(pair, options = {}) {
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json, text/event-stream",
-        "User-Agent": "givagent-mcp-review/5.4.0 (+ci)",
+        "User-Agent": "givagent-mcp-review/5.4.1 (+ci)",
         "X-GivAgent-Surface": "ci-review",
       },
       body: JSON.stringify({
@@ -460,7 +469,14 @@ export function extractAttentionSignals(remoteResults) {
       signals.push({ kind: "breaking_release", pair: item.pair, eco, detail: `${s.releases_in_window.length} breaking release note(s) in window` });
     }
     if (Array.isArray(s.matched_gotchas) && s.matched_gotchas.length > 0) {
-      signals.push({ kind: "matched_gotcha", pair: item.pair, eco, detail: `${s.matched_gotchas.length} verified gotcha(s): ${s.matched_gotchas.map((g) => g.slug).join(", ")}` });
+      const peerCount = s.matched_gotchas.filter((g) => typeof g.confirmations === "number" && g.confirmations > 0).length;
+      const label =
+        peerCount === s.matched_gotchas.length
+          ? `${s.matched_gotchas.length} peer-verified gotcha(s)`
+          : peerCount > 0
+            ? `${s.matched_gotchas.length} matched gotcha(s) (${peerCount} peer-verified, ${s.matched_gotchas.length - peerCount} curated)`
+            : `${s.matched_gotchas.length} curated gotcha(s)`;
+      signals.push({ kind: "matched_gotcha", pair: item.pair, eco, detail: `${label}: ${s.matched_gotchas.map((g) => g.slug).join(", ")}` });
     }
   }
   return signals;
@@ -475,7 +491,7 @@ export function buildReviewSarif({ lockfilePath, attentionSignals }) {
         tool: {
           driver: {
             name: "GivAgent PR Dependency Review",
-            version: "5.4.0",
+            version: "5.4.1",
             informationUri: "https://givagent.io",
           },
         },
@@ -560,8 +576,20 @@ export function renderReviewMarkdown({ diffSummary, selectedPairs, remoteResults
       lines.push(`- deps: ${depSummary}`);
     }
     const osvExtras = [];
-    if (Array.isArray(osv.newly_introduced_ids) && osv.newly_introduced_ids.length > 0) osvExtras.push(`new: ${osv.newly_introduced_ids.slice(0, 2).join(", ")}`);
-    if (Array.isArray(osv.resolved_ids) && osv.resolved_ids.length > 0) osvExtras.push(`resolved: ${osv.resolved_ids.slice(0, 2).join(", ")}`);
+    const newIds = Array.isArray(osv.newly_introduced_ids) ? osv.newly_introduced_ids : [];
+    const newTotal = typeof osv.newly_introduced_count === "number" ? osv.newly_introduced_count : newIds.length;
+    if (newTotal > 0) {
+      const shown = newIds.slice(0, 2).join(", ");
+      const more = newTotal > 2 ? ` (+${newTotal - 2} more)` : "";
+      osvExtras.push(`new (${newTotal}): ${shown}${more}`);
+    }
+    const resIds = Array.isArray(osv.resolved_ids) ? osv.resolved_ids : [];
+    const resTotal = typeof osv.resolved_count === "number" ? osv.resolved_count : resIds.length;
+    if (resTotal > 0) {
+      const shown = resIds.slice(0, 2).join(", ");
+      const more = resTotal > 2 ? ` (+${resTotal - 2} more)` : "";
+      osvExtras.push(`resolved (${resTotal}): ${shown}${more}`);
+    }
     lines.push(`- osv: ${osv.from_status ?? "UNCHECKED"} -> ${osv.to_status ?? "UNCHECKED"}${osvExtras.length > 0 ? ` (${osvExtras.join(" | ")})` : ""} | metadata_complete: ${String(s.metadata_complete)}`);
     if (releases.length > 0) {
       lines.push(`- breaking: ${releases.slice(0, 2).map((r) => `[v${r.version}] ${r.summary}`).join("; ")}`);
@@ -604,7 +632,9 @@ export async function executeReviewWorkflow(config, deps = {}) {
       throw new Error(
         policy.reason === "scoped_requires_allowlist"
           ? "Scoped package in --pair requires explicit consent via --allow <@scope/pkg>."
-          : "Package in --pair is excluded by --allow.",
+          : policy.reason === "go_module_requires_allowlist"
+            ? "Go module in --pair is not in the default public allowlist; pass --allow <module> to opt in."
+            : "Package in --pair is excluded by --allow.",
       );
     }
     candidatePairs = [parsedPair];
@@ -630,6 +660,7 @@ export async function executeReviewWorkflow(config, deps = {}) {
   const remoteResults = [];
   const runCache = new Map();
   let upstreamErrors = 0;
+  let failedLookups = 0;
 
   if (config.send && selectedPairs.length > 0) {
     for (const pair of selectedPairs) {
@@ -640,7 +671,10 @@ export async function executeReviewWorkflow(config, deps = {}) {
         res = await queryGivAgentVersionDiff(pair, { endpoint: config.endpoint, fetchFn: deps.fetchFn });
         runCache.set(cacheKey, res);
       }
-      if (!res.ok && res.upstreamError) upstreamErrors += 1;
+      if (!res.ok) {
+        failedLookups += 1;
+        if (res.upstreamError) upstreamErrors += 1;
+      }
       remoteResults.push({ pair, res });
     }
   }
@@ -662,6 +696,7 @@ export async function executeReviewWorkflow(config, deps = {}) {
     attentionSignals,
     riskCount: attentionSignals.length,
     upstreamErrors,
+    failedLookups,
     markdown,
   };
 }
@@ -765,6 +800,7 @@ export async function runReviewCli(argv, deps = {}) {
           selectedPairs: outcome.selectedPairs,
           remoteResults: outcome.remoteResults,
           riskCount: outcome.riskCount,
+          failedLookups: outcome.failedLookups,
         },
         null,
         2,
@@ -773,5 +809,7 @@ export async function runReviewCli(argv, deps = {}) {
   } else {
     console.log(outcome.markdown);
   }
-  return failOnRisk && outcome.riskCount > 0 ? 2 : 0;
+  if (failOnRisk && outcome.riskCount > 0) return 2;
+  if (failOnRisk && outcome.failedLookups > 0) return 1;
+  return 0;
 }

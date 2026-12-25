@@ -61,6 +61,10 @@ outputs:
     description: Number of public direct dependency upgrades detected.
   risk_count:
     description: Number of attention signals (raised runtime floor, new CVEs, breaking notes, or matched gotchas).
+  failed_lookups:
+    description: Number of dependency diff lookups that failed or could not be verified.
+  review_status:
+    description: Overall run status (ok, clean, incomplete, or error).
 
 runs:
   using: node20

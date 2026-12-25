@@ -61,3 +61,117 @@ export function isVerifiedPublicNpmScope(pkgName) {
   const scope = pkgName.slice(0, slash).toLowerCase();
   return VERIFIED_PUBLIC_NPM_SCOPES.has(scope);
 }
+
+// Canonical public Go module domains (not multi-tenant private code hosts) and
+// curated public GitHub organizations so private github.com/<company>/<repo>
+// modules are never sent or emitted unless explicitly approved via --allow.
+export const VERIFIED_PUBLIC_GO_DOMAINS = [
+  "golang.org/x/",
+  "google.golang.org/",
+  "gopkg.in/",
+  "go.uber.org/",
+  "go.opentelemetry.io/",
+  "go.etcd.io/",
+  "k8s.io/",
+  "sigs.k8s.io/",
+  "cloud.google.com/go",
+  "gorm.io/",
+  "entgo.io/",
+  "gonum.org/",
+  "cel.dev/",
+  "buf.build/",
+];
+
+export const VERIFIED_PUBLIC_GO_GITHUB_ORGS = new Set([
+  "99designs",
+  "a-h",
+  "anthropics",
+  "aws",
+  "azure",
+  "cenkalti",
+  "cespare",
+  "charmbracelet",
+  "clickhouse",
+  "cloudflare",
+  "confluentinc",
+  "containerd",
+  "datadog",
+  "docker",
+  "elastic",
+  "fatih",
+  "fsnotify",
+  "getsentry",
+  "gin-gonic",
+  "go-chi",
+  "go-kit",
+  "go-logr",
+  "go-playground",
+  "go-redis",
+  "go-sql-driver",
+  "go-yaml",
+  "gofiber",
+  "golang",
+  "golang-jwt",
+  "golang-migrate",
+  "google",
+  "googleapis",
+  "gorilla",
+  "graphql-go",
+  "grpc-ecosystem",
+  "hashicorp",
+  "ibm",
+  "jackc",
+  "joho",
+  "klauspost",
+  "labstack",
+  "lib",
+  "mattn",
+  "minio",
+  "mitchellh",
+  "modelcontextprotocol",
+  "natefinch",
+  "nats-io",
+  "openai",
+  "opencontainers",
+  "pelletier",
+  "pkg",
+  "pressly",
+  "prometheus",
+  "redis",
+  "rs",
+  "samber",
+  "segmentio",
+  "shopify",
+  "shopspring",
+  "sirupsen",
+  "sony",
+  "sourcegraph",
+  "spf13",
+  "sqlc-dev",
+  "stretchr",
+  "stripe",
+  "templ-go",
+  "testcontainers",
+  "tidwall",
+  "twmb",
+  "uber-go",
+  "uptrace",
+  "urfave",
+  "valyala",
+  "vektah",
+]);
+
+export function isVerifiedPublicGoModule(modPath) {
+  if (typeof modPath !== "string" || !modPath.trim()) return false;
+  const lower = modPath.trim().toLowerCase();
+  for (const prefix of VERIFIED_PUBLIC_GO_DOMAINS) {
+    if (lower === prefix || lower.startsWith(prefix)) return true;
+  }
+  if (lower.startsWith("github.com/")) {
+    const parts = lower.split("/");
+    if (parts.length >= 3 && VERIFIED_PUBLIC_GO_GITHUB_ORGS.has(parts[1])) {
+      return true;
+    }
+  }
+  return false;
+}

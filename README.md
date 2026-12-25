@@ -77,9 +77,10 @@ npx givagent-mcp
 npx givagent-mcp review --base main --head HEAD
 ```
 
-Or drop the zero-key 1-line GitHub Action into any pull request workflow (writes Job Summary with zero extra permissions, 0 network calls on clean PRs, optional `post_pr_comment: true` and SARIF 2.1.0):
+Or drop the zero-key 1-line GitHub Action into any pull request workflow (writes Job Summary with zero extra permissions, auto-fetches shallow base commits when origin is reachable or works offline with `fetch-depth: 0`, 0 network calls on clean PRs, optional `post_pr_comment: true` and SARIF 2.1.0):
 
 ```yaml
+- uses: actions/checkout@v4
 - uses: seankwon816/givagent-mcp@v5
 ```
 
