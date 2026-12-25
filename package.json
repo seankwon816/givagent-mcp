@@ -9,6 +9,7 @@
   },
   "files": [
     "bin/givagent-mcp.mjs",
+    "bin/lockfile-review.mjs",
     "README.md",
     "LICENSE",
     "server.json",

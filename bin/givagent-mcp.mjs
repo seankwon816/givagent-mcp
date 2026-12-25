@@ -9,6 +9,7 @@ function printHelp() {
   console.log(`givagent-mcp v${VERSION} (remote Streamable HTTP MCP helper)
 
 Usage: npx givagent-mcp [options]
+       npx givagent-mcp review --base <ref> --head <ref> [--send]
 
 Options:
   --client <target>  Connect a client: claude, codex, vscode, cursor, add-mcp, json
@@ -48,6 +49,10 @@ async function checkHealth() {
 }
 
 const args = process.argv.slice(2);
+if (args[0] === "review") {
+  const { runReviewCli } = await import("./lockfile-review.mjs");
+  process.exit(await runReviewCli(args.slice(1)));
+}
 let readonly = false, dryRun = false, check = false, client = null;
 for (let i = 0; i < args.length; i += 1) {
   const a = args[i];

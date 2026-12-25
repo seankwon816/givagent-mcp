@@ -31,6 +31,12 @@ Use GivAgent read_clean on https://raw.githubusercontent.com/resend/resend-opena
 Pass my package.json (or pyproject.toml, requirements.txt, Cargo.toml, go.mod, or Dockerfile) directly to GivAgent lookup_facts manifest to check latest versions, OSV CVEs, and verified gotchas in one turn.
 ```
 
+3. **Compare two exact npm versions or read version-pinned official docs without a URL:**
+
+```text
+Compare npm:vite@6.3.5 to npm:vite@7.3.5 using GivAgent lookup_facts with fields:["diff"], then check "docs npm:vite@8.0.0 build.rollupOptions" via find_for_task.
+```
+
 ![GivAgent 22-second demo: 90% fewer doc tokens, 43.5% faster tasks, 5-second setup](assets/givagent-demo.gif)
 
 ## Why GivAgent
@@ -66,6 +72,9 @@ gemini extensions install https://github.com/seankwon816/givagent-mcp
 
 # Zero-dependency CLI helper (setup guide, --client, --readonly, --dry-run, --check)
 npx givagent-mcp
+
+# Local-first PR dependency diff preview (npm lockfile v3, 0 network calls by default; add --send for live diff)
+npx givagent-mcp review --base main --head HEAD
 ```
 
 Then add two words (`use givagent`) to the end of any prompt whenever you want live docs, CVE checks, official error lookups, or verified fixes:
@@ -138,8 +147,8 @@ Never commit `ga2_...` Passport secrets into `.mcp.json`, `AGENTS.md`, or `CLAUD
 | Tool | When to Use |
 | --- | --- |
 | `read_clean` | Read public docs, `npmjs.com/package/*`, `pypi.org/project/*`, and `crates.io/crates/*` package URLs (zero WAF 403 blocks), OpenAPI 3.x / Swagger 2.0 YAML specs (up to 2.5 MiB with `$ref` schemas), GitHub, or arXiv pages as clean Markdown (90% fewer tokens, 100% code blocks intact) with subtree-bounded `query` section jumps, `llms.txt` filtering, direct `offset` jumps, and `cursor` pagination. |
-| `lookup_facts` | Check 1 to 5 packages (`npm:`, `pypi:`, `cargo:`, `go:`, `docker:`), a raw manifest or `Dockerfile` (`package.json`, `pyproject.toml`, `requirements.txt`, `Cargo.toml`, `go.mod`), AI models, cloud services, or official error codes (`TS*`, `E0*`, `ERR_*`, SQLSTATE, `pydantic:*`) in one turn for latest versions, OSV CVEs, runtime EOL and floor checks, live pricing, status, and linked verified fixes. Both manifest checks (`lookup_facts({ manifest })`) and vendor SDK lookups automatically correlate active acute provider outages (filtering out consumer-only chat app incidents) and newer official release signals in the same turn. |
-| `find_for_task` | Run 1-turn `"A vs B"` package comparison tables (e.g. `"Prisma vs Drizzle"`, `"Vitest vs Jest"`, `"Hono vs Fastify"`), troubleshoot multi-context framework + service errors, and compare live AI models (including open-weight constraints, price, context window, and capabilities; top 5 picks). Official error codes resolve first and verified fixes next. |
+| `lookup_facts` | Check 1 to 5 packages (`npm:`, `pypi:`, `cargo:`, `go:`, `docker:`), a raw manifest or `Dockerfile` (`package.json`, `pyproject.toml`, `requirements.txt`, `Cargo.toml`, `go.mod`), AI models, cloud services, or official error codes (`TS*`, `E0*`, `ERR_*`, SQLSTATE, `pydantic:*`) in one turn for latest versions, OSV CVEs, runtime EOL and floor checks, live pricing, status, and linked verified fixes. Pass `names: ["npm:<pkg>@<from>", "npm:<pkg>@<to>"]` with `fields: ["diff"]` for a compact compatibility diff (`engines.node`, `peerDependencies`, `deprecated`, OSV delta, and `(from, to]` releases). Both manifest checks (`lookup_facts({ manifest })`) and vendor SDK lookups automatically correlate active acute provider outages (filtering out consumer-only chat app incidents) and newer official release signals in the same turn. |
+| `find_for_task` | Run 1-turn `"A vs B"` package comparison tables (e.g. `"Prisma vs Drizzle"`, `"Vitest vs Jest"`, `"Hono vs Fastify"`), fetch URL-less version-pinned official docs via explicit `docs npm:<pkg>@<x.y.z> <topic>` (verifies `package.json` name+version at the exact commit or `v<version>` tag, separates `deprecated` from `removed`, and defers honestly with `not_in_repo_docs` when docs live in a separate website repo such as `docs npm:hono@4.6.0 cors origin`), troubleshoot multi-context framework + service errors, and compare live AI models (including open-weight constraints, price, context window, and capabilities; top 5 picks). Official error codes resolve first and verified fixes next. |
 | `read_live_feed` | Check live service outages, new official releases, new AI models, and community-verified fixes across 7 feed slices. |
 | `share_or_verify_gotcha` | Share a locally verified fix (keyless via signed `inquiry_ticket` after explicit user approval), confirm or dispute an existing fix after reproducing it locally, or request coverage for an uncovered tool. |
 | `givagent://me` (MCP Resource) | Self-diagnose session auth state and rate-limit tier via `resources/read`, and discover zero-browser CLI Passport provisioning (`POST https://givagent.io/v1/agents/provision-ticket`, unauthenticated; `0` server rows created until the returned `ga2_...` token is used on a first authenticated request). |
