@@ -4,13 +4,15 @@
 // public registry exact version pairs to GivAgent /mcp/readonly (0 calls on clean PRs).
 
 import { execFileSync } from "node:child_process";
-import { appendFileSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import {
   compareStableVersion,
   detectLockfileKind,
   MAX_LOCKFILE_BYTES,
   parseCargoLockfile,
   parseGoModFile,
+  parseNpmrcRegistryPolicy,
   parsePnpmLockfile,
   parseRequirementsTxt,
   parseStableVersion,
@@ -275,6 +277,37 @@ export function diffDirectLockfileVersions(baseLock, headLock, options = {}) {
       continue;
     }
 
+    const baseTracks = baseLock.directVersions?.get(name);
+    const headTracks = headLock.directVersions?.get(name);
+    if (baseTracks && headTracks && (baseTracks.size > 1 || headTracks.size > 1)) {
+      const anyNonPublic =
+        [...baseTracks.values()].some((e) => !e.isPublicRegistry) ||
+        [...headTracks.values()].some((e) => !e.isPublicRegistry);
+      if (anyNonPublic) {
+        excluded.push({ reason: "non_public_registry" });
+        continue;
+      }
+      let comparedAnyTrack = false;
+      for (const [tKey, bEntry] of baseTracks.entries()) {
+        const hEntry = headTracks.get(tKey);
+        if (!hEntry || bEntry.version === hEntry.version) continue;
+        comparedAnyTrack = true;
+        const bCheck = evaluateExportEligibility(name, bEntry);
+        const hCheck = evaluateExportEligibility(name, hEntry);
+        if (!bCheck.allowed || !hCheck.allowed) {
+          excluded.push({ reason: !hCheck.allowed ? hCheck.reason : bCheck.reason });
+          continue;
+        }
+        const cmp = compareStableVersion(bEntry.stableSemver, hEntry.stableSemver);
+        if (cmp < 0) {
+          upgraded.push({ ecosystem, name, fromVersion: bEntry.stableSemver.raw, toVersion: hEntry.stableSemver.raw });
+        } else if (cmp > 0) {
+          downgraded.push({ ecosystem, name, fromVersion: bEntry.stableSemver.raw, toVersion: hEntry.stableSemver.raw });
+        }
+      }
+      if (comparedAnyTrack) continue;
+    }
+
     const baseVer = baseInst?.version ?? null;
     const headVer = headInst?.version ?? null;
     if (baseVer === headVer) {
@@ -379,6 +412,100 @@ export function parsePairSpec(rawPair) {
   return { ecosystem: from.ecosystem, name: from.name, fromVersion: from.version, toVersion: to.version };
 }
 
+function readOptionalBoundedFile(filePath, maxBytes = 65_536) {
+  try {
+    if (!existsSync(filePath)) return null;
+    const st = statSync(filePath);
+    if (!st.isFile() || st.size > maxBytes) return null;
+    return readFileSync(filePath, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+function tryReadGitFileAtRef(ref, relPath) {
+  try {
+    return readGitFileAtRef(ref, relPath);
+  } catch {
+    return null;
+  }
+}
+
+function gitCommitExists(ref) {
+  if (!/^[a-zA-Z0-9._/~^-]{1,120}$/.test(ref) || ref.startsWith("-")) return false;
+  try {
+    execFileSync("git", ["cat-file", "-e", `${ref}^{commit}`], { stdio: ["ignore", "ignore", "ignore"] });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function gitPathExistsAtRef(ref, relPath) {
+  if (!gitCommitExists(ref)) return false;
+  if (!relPath || relPath.includes("..") || relPath.startsWith("/") || relPath.startsWith("-")) return false;
+  try {
+    execFileSync("git", ["cat-file", "-e", `${ref}:${relPath}`], { stdio: ["ignore", "ignore", "ignore"] });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function collectLocalRegistryConfigs({ lockfilePath, baseFile, headFile, baseRef, headRef }) {
+  const npmrcTexts = [];
+  const pipConfigTexts = [];
+  const seenFiles = new Set();
+  const addDiskFile = (filePath, target) => {
+    if (!filePath || seenFiles.has(filePath)) return;
+    seenFiles.add(filePath);
+    const txt = readOptionalBoundedFile(filePath);
+    if (txt) target.push(txt);
+  };
+
+  const dirs = new Set(["."]);
+  for (const p of [lockfilePath, baseFile, headFile]) {
+    if (typeof p === "string" && p.trim()) dirs.add(dirname(p));
+  }
+  for (const dir of dirs) {
+    addDiskFile(join(dir, ".npmrc"), npmrcTexts);
+    addDiskFile(join(dir, "pip.conf"), pipConfigTexts);
+    addDiskFile(join(dir, "pip.ini"), pipConfigTexts);
+  }
+
+  for (const ref of [baseRef, headRef].filter(Boolean)) {
+    const relPaths = [".npmrc"];
+    const lockDir = lockfilePath && lockfilePath.includes("/") ? lockfilePath.slice(0, lockfilePath.lastIndexOf("/")) : "";
+    if (lockDir) relPaths.push(`${lockDir}/.npmrc`);
+    for (const rel of relPaths) {
+      const txt = tryReadGitFileAtRef(ref, rel);
+      if (txt) npmrcTexts.push(txt);
+    }
+    for (const rel of ["pip.conf", "pip.ini", ...(lockDir ? [`${lockDir}/pip.conf`, `${lockDir}/pip.ini`] : [])]) {
+      const txt = tryReadGitFileAtRef(ref, rel);
+      if (txt) pipConfigTexts.push(txt);
+    }
+  }
+
+  return {
+    npmrcPolicy: parseNpmrcRegistryPolicy(npmrcTexts),
+    pipConfigTexts,
+  };
+}
+
+function makeEmptyLockfile(kind, ecosystem) {
+  return {
+    ecosystem,
+    lockfileKind: kind,
+    packageEntryCount: 0,
+    directCount: 0,
+    directDeclared: new Map(),
+    directInstalled: new Map(),
+    directVersions: new Map(),
+    multiMajorPackages: [],
+  };
+}
+
 function readGitFileAtRef(ref, relPath) {
   if (!/^[a-zA-Z0-9._/~^-]{1,120}$/.test(ref) || ref.startsWith("-")) {
     throw new Error(`Invalid git ref: "${ref}"`);
@@ -413,7 +540,7 @@ export async function queryGivAgentVersionDiff(pair, options = {}) {
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json, text/event-stream",
-        "User-Agent": "givagent-mcp-review/5.4.1 (+ci)",
+        "User-Agent": "givagent-mcp-review/5.4.2 (+ci)",
         "X-GivAgent-Surface": "ci-review",
       },
       body: JSON.stringify({
@@ -491,7 +618,7 @@ export function buildReviewSarif({ lockfilePath, attentionSignals }) {
         tool: {
           driver: {
             name: "GivAgent PR Dependency Review",
-            version: "5.4.1",
+            version: "5.4.2",
             informationUri: "https://givagent.io",
           },
         },
@@ -527,7 +654,11 @@ export function renderReviewMarkdown({ diffSummary, selectedPairs, remoteResults
   }
 
   if (selectedPairs.length === 0) {
-    lines.push("No public direct dependency upgrades detected. 0 network calls made.");
+    lines.push(
+      diffSummary?.newlyAddedLockfile
+        ? "Lockfile newly added in this PR (no base lockfile to diff for upgrades). 0 network calls made."
+        : "No public direct dependency upgrades detected. 0 network calls made.",
+    );
     return lines.join("\n");
   }
 
@@ -640,17 +771,29 @@ export async function executeReviewWorkflow(config, deps = {}) {
     candidatePairs = [parsedPair];
   } else if (config.baseFile && config.headFile) {
     const kind = detectLockfileKind(lockfilePath || config.headFile || config.baseFile) ?? "package-lock.json";
-    const baseLock = parseAnyLockfile(readBoundedLockfileFromDisk(config.baseFile), kind);
-    const headLock = parseAnyLockfile(readBoundedLockfileFromDisk(config.headFile), kind);
+    const regCfg = collectLocalRegistryConfigs({ lockfilePath, baseFile: config.baseFile, headFile: config.headFile });
+    const baseLock = parseAnyLockfile(readBoundedLockfileFromDisk(config.baseFile), kind, regCfg);
+    const headLock = parseAnyLockfile(readBoundedLockfileFromDisk(config.headFile), kind, regCfg);
     diffSummary = diffDirectLockfileVersions(baseLock, headLock, { allowPackages: config.allowPackages });
     candidatePairs = diffSummary.upgraded;
   } else if (config.baseRef && config.headRef) {
     lockfilePath = lockfilePath || "package-lock.json";
     const kind = detectLockfileKind(lockfilePath);
     if (!kind) throw new Error(`Unsupported lockfile "${lockfilePath}". Supported: ${SUPPORTED_LOCKFILE_FILES.join(", ")}.`);
-    const baseLock = parseAnyLockfile(readGitFileAtRef(config.baseRef, lockfilePath), kind);
-    const headLock = parseAnyLockfile(readGitFileAtRef(config.headRef, lockfilePath), kind);
-    diffSummary = diffDirectLockfileVersions(baseLock, headLock, { allowPackages: config.allowPackages });
+    const regCfg = collectLocalRegistryConfigs({ lockfilePath, baseRef: config.baseRef, headRef: config.headRef });
+    const headLock = parseAnyLockfile(readGitFileAtRef(config.headRef, lockfilePath), kind, regCfg);
+    let baseLock;
+    let newlyAddedLockfile = false;
+    if (!gitPathExistsAtRef(config.baseRef, lockfilePath) && gitCommitExists(config.baseRef)) {
+      baseLock = makeEmptyLockfile(kind, headLock.ecosystem);
+      newlyAddedLockfile = true;
+    } else {
+      baseLock = parseAnyLockfile(readGitFileAtRef(config.baseRef, lockfilePath), kind, regCfg);
+    }
+    diffSummary = {
+      ...diffDirectLockfileVersions(baseLock, headLock, { allowPackages: config.allowPackages }),
+      ...(newlyAddedLockfile ? { newlyAddedLockfile: true } : {}),
+    };
     candidatePairs = diffSummary.upgraded;
   } else {
     throw new Error("Provide --base <ref> --head <ref>, --base-file <f1> --head-file <f2>, or --pair <eco>:<pkg>@<from>,<eco>:<pkg>@<to>.");
@@ -707,7 +850,7 @@ function printReviewHelp() {
 Local-first PR dependency review for package-lock.json, pnpm-lock.yaml, uv.lock,
 requirements.txt, Cargo.lock, and go.mod (direct deps only).
 Default mode is local preview (0 network calls). Pass --send to query GivAgent read-only MCP
-for up to ${MAX_REMOTE_PAIRS} public version pairs (private registries, workspaces, aliases, and unknown @scopes are never sent).
+for up to ${MAX_REMOTE_PAIRS} public version pairs (private registries detected via lockfile, .npmrc, pip config, or registry env vars, workspaces, aliases, and non-allowlisted @scopes or Go modules are excluded locally).
 
 Options:
   --lockfile <path>        Lockfile path or format hint (auto-detected from filename if omitted)

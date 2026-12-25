@@ -70,6 +70,8 @@ export function ensureGitRefAvailable(ref, execFn = execFileSync) {
 }
 
 function detectChangedLockfile(baseRef, headRef, execFn = execFileSync) {
+  let diffFailed = false;
+  let diffError = null;
   try {
     const out = execFn("git", ["diff", "--name-only", baseRef, headRef], {
       encoding: "utf8",
@@ -77,19 +79,18 @@ function detectChangedLockfile(baseRef, headRef, execFn = execFileSync) {
     });
     const changed = out.split("\n").map((s) => s.trim()).filter(Boolean);
     for (const supported of SUPPORTED_LOCKFILE_FILES) {
-      if (changed.includes(supported)) return supported;
+      if (changed.includes(supported)) return { lockfilePath: supported, diffFailed: false, diffError: null };
     }
     for (const file of changed) {
       const base = file.split("/").pop();
-      if (base && SUPPORTED_LOCKFILE_FILES.includes(base)) return file;
+      if (base && SUPPORTED_LOCKFILE_FILES.includes(base)) return { lockfilePath: file, diffFailed: false, diffError: null };
     }
-  } catch {
-    // Fall back to existing file on disk
+    return { lockfilePath: null, diffFailed: false, diffError: null };
+  } catch (err) {
+    diffFailed = true;
+    diffError = err instanceof Error ? err.message : String(err);
   }
-  for (const supported of SUPPORTED_LOCKFILE_FILES) {
-    if (existsSync(supported)) return supported;
-  }
-  return null;
+  return { lockfilePath: null, diffFailed, diffError };
 }
 
 async function upsertStickyPrComment({ token, repoFullName, prNumber, markdown, fetchFn = fetch }) {
@@ -98,7 +99,7 @@ async function upsertStickyPrComment({ token, repoFullName, prNumber, markdown, 
   const headers = {
     Authorization: `Bearer ${token}`,
     Accept: "application/vnd.github+json",
-    "User-Agent": "givagent-mcp-action/5.4.1",
+    "User-Agent": "givagent-mcp-action/5.4.2",
     "X-GitHub-Api-Version": "2022-11-28",
   };
   const body = `${STICKY_MARKER}\n${markdown}`;
@@ -152,7 +153,8 @@ export async function runGithubAction(deps = {}) {
   ensureGitRefAvailable(headRef, execFn);
 
   const explicitLockfile = envInput("lockfile", "");
-  const lockfilePath = explicitLockfile || detectChangedLockfile(baseRef, headRef, execFn);
+  const detected = explicitLockfile ? { lockfilePath: explicitLockfile, diffFailed: false, diffError: null } : detectChangedLockfile(baseRef, headRef, execFn);
+  const lockfilePath = detected.lockfilePath;
   const allowRaw = envInput("allow_packages", "");
   const maxPairs = Math.min(MAX_REMOTE_PAIRS, Math.max(1, Number(envInput("max_pairs", String(MAX_REMOTE_PAIRS))) || MAX_REMOTE_PAIRS));
   const postPrComment = isTruthy(envInput("post_pr_comment", "false"));
@@ -162,6 +164,22 @@ export async function runGithubAction(deps = {}) {
   const sarifFile = envInput("sarif_file", "");
   const endpoint = envInput("endpoint", DEFAULT_READONLY_ENDPOINT);
   const token = envInput("github_token", process.env.GITHUB_TOKEN || "");
+
+  if (detected.diffFailed) {
+    const msg = `Could not diff ${baseRef}..${headRef} to detect changed lockfiles: ${detected.diffError ?? "git diff failed"}`;
+    const notice = [
+      "## GivAgent PR Dependency Review (Review could not run)",
+      "",
+      `Warning: ${msg}`,
+      "",
+      "If your workflow uses a shallow checkout and origin cannot be fetched, pass `fetch-depth: 0` to `actions/checkout@v4`.",
+    ].join("\n");
+    appendStepSummary(notice);
+    console.warn(`GivAgent PR Review could not run: ${msg}`);
+    writeGithubOutputs({ upgraded_count: 0, risk_count: 0, failed_lookups: 0, review_status: "error" });
+    if (failOnRisk || !softWarn) return 1;
+    return 0;
+  }
 
   if (!lockfilePath) {
     console.log("GivAgent PR Review: no supported lockfile changed. 0 network calls made.");

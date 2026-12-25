@@ -67,5 +67,5 @@ outputs:
     description: Overall run status (ok, clean, incomplete, or error).
 
 runs:
-  using: node20
+  using: node24
   main: bin/github-action.mjs

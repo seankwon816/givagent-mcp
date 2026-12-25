@@ -79,7 +79,6 @@ export const VERIFIED_PUBLIC_GO_DOMAINS = [
   "entgo.io/",
   "gonum.org/",
   "cel.dev/",
-  "buf.build/",
 ];
 
 export const VERIFIED_PUBLIC_GO_GITHUB_ORGS = new Set([
