@@ -9,6 +9,7 @@ import { dirname, join } from "node:path";
 import {
   compareStableVersion,
   detectLockfileKind,
+  hasNonPublicPipConfigOrEnv,
   isGoModulePrivateByEnv,
   MAX_LOCKFILE_BYTES,
   parseCargoLockfile,
@@ -73,14 +74,29 @@ function normalizeAllowSet(allowPackages) {
     : null;
 }
 
-function evaluatePairPolicy(name, allowSet, ecosystem = "npm", publicRegistry = false) {
+function evaluatePairPolicy(name, allowSet, ecosystem = "npm", publicRegistry = false, regCfg = null) {
   const lower = name.toLowerCase();
+  if (ecosystem === "npm") {
+    const npmrcPolicy = regCfg?.npmrcPolicy ?? parseNpmrcRegistryPolicy([]);
+    const scope = isScopedNpmName(name) && name.includes("/") ? name.slice(0, name.indexOf("/")).toLowerCase() : null;
+    if (npmrcPolicy.defaultRegistryPrivate || (scope !== null && npmrcPolicy.privateScopes.has(scope))) {
+      return {
+        allowed: false,
+        reason: npmrcPolicy.customUserconfigBlocked ? "custom_npm_userconfig" : "npm_private_registry",
+      };
+    }
+  }
+  if (ecosystem === "pypi" && hasNonPublicPipConfigOrEnv(regCfg?.pipConfigTexts ?? [])) {
+    return { allowed: false, reason: "pypi_private_registry" };
+  }
   if (ecosystem === "go" && isGoModulePrivateByEnv(name)) {
     return { allowed: false, reason: "go_private_env" };
   }
-  if (allowSet) {
-    if (!allowSet.has(lower)) return { allowed: false, reason: "not_in_allowlist" };
+  if (allowSet && allowSet.has(lower)) {
     return { allowed: true, reason: null };
+  }
+  if (allowSet && !publicRegistry) {
+    return { allowed: false, reason: "not_in_allowlist" };
   }
   if (ecosystem === "npm" && isScopedNpmName(name) && !isVerifiedPublicNpmScope(name)) {
     return { allowed: false, reason: "scoped_requires_allowlist" };
@@ -131,7 +147,7 @@ export function parseNpmLockfileV3(rawText, options = {}) {
 
   const rootEntry = packages[""] && typeof packages[""] === "object" ? packages[""] : {};
   const directDeclared = new Map();
-  for (const section of ["dependencies", "devDependencies"]) {
+  for (const section of ["dependencies", "devDependencies", "optionalDependencies"]) {
     const map = rootEntry[section];
     if (!map || typeof map !== "object" || Array.isArray(map)) continue;
     for (const [name, spec] of Object.entries(map)) {
@@ -258,10 +274,12 @@ export function diffDirectLockfileVersions(baseLock, headLock, options = {}) {
       return { allowed: false, reason: inst.excludedReason ?? "non_public_registry" };
     }
     const lower = name.toLowerCase();
-    if (allowSet) {
-      if (!allowSet.has(lower)) return { allowed: false, reason: "not_in_allowlist" };
+    if (allowSet && allowSet.has(lower)) {
       if (!inst.stableSemver) return { allowed: false, reason: "prerelease_or_non_semver" };
       return { allowed: true, reason: null };
+    }
+    if (allowSet && !publicRegistry) {
+      return { allowed: false, reason: "not_in_allowlist" };
     }
     if (ecosystem === "npm" && isScopedNpmName(name) && !isVerifiedPublicNpmScope(name)) {
       return { allowed: false, reason: "scoped_requires_allowlist" };
@@ -297,11 +315,11 @@ export function diffDirectLockfileVersions(baseLock, headLock, options = {}) {
     const baseTracks = baseLock.directVersions?.get(name);
     const headTracks = headLock.directVersions?.get(name);
     if (baseTracks && headTracks && (baseTracks.size > 1 || headTracks.size > 1)) {
-      const anyPrivate =
-        [...baseTracks.values()].some((e) => (typeof e.isPrivateConfirmed === "boolean" ? e.isPrivateConfirmed : !e.isPublicRegistry)) ||
-        [...headTracks.values()].some((e) => (typeof e.isPrivateConfirmed === "boolean" ? e.isPrivateConfirmed : !e.isPublicRegistry));
-      if (anyPrivate) {
-        excluded.push({ reason: "non_public_registry" });
+      const privateTrack = [...baseTracks.values(), ...headTracks.values()].find((e) =>
+        typeof e.isPrivateConfirmed === "boolean" ? e.isPrivateConfirmed : !e.isPublicRegistry,
+      );
+      if (privateTrack) {
+        excluded.push({ reason: privateTrack.excludedReason ?? "non_public_registry" });
         continue;
       }
       const seenDiffKeys = new Set();
@@ -353,8 +371,16 @@ export function diffDirectLockfileVersions(baseLock, headLock, options = {}) {
       }
       for (const [owner, bList] of unmatchedBaseByOwner.entries()) {
         const hList = unmatchedHeadByOwner.get(owner);
-        if (bList.length === 1 && hList && hList.length === 1) {
-          compareTrackPair(bList[0], hList[0]);
+        if (hList && bList.length > 0 && bList.length === hList.length) {
+          const sortedB = [...bList].sort((a, b) =>
+            a.stableSemver && b.stableSemver ? compareStableVersion(a.stableSemver, b.stableSemver) : 0,
+          );
+          const sortedH = [...hList].sort((a, b) =>
+            a.stableSemver && b.stableSemver ? compareStableVersion(a.stableSemver, b.stableSemver) : 0,
+          );
+          for (let idx = 0; idx < sortedB.length; idx += 1) {
+            compareTrackPair(sortedB[idx], sortedH[idx]);
+          }
         }
       }
       continue;
@@ -554,6 +580,13 @@ function collectLocalRegistryConfigs({ lockfilePath, baseFile, headFile, baseRef
   };
 }
 
+function ecosystemForLockfileKind(kind) {
+  if (kind === "uv.lock" || kind === "requirements.txt") return "pypi";
+  if (kind === "Cargo.lock") return "cargo";
+  if (kind === "go.mod") return "go";
+  return "npm";
+}
+
 function makeEmptyLockfile(kind, ecosystem) {
   return {
     ecosystem,
@@ -601,7 +634,7 @@ export async function queryGivAgentVersionDiff(pair, options = {}) {
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json, text/event-stream",
-        "User-Agent": "givagent-mcp-review/5.4.3 (+ci)",
+        "User-Agent": "givagent-mcp-review/5.4.4 (+ci)",
         "X-GivAgent-Surface": "ci-review",
       },
       body: JSON.stringify({
@@ -679,7 +712,7 @@ export function buildReviewSarif({ lockfilePath, attentionSignals }) {
         tool: {
           driver: {
             name: "GivAgent PR Dependency Review",
-            version: "5.4.3",
+            version: "5.4.4",
             informationUri: "https://givagent.io",
           },
         },
@@ -705,6 +738,12 @@ export function renderReviewMarkdown({ diffSummary, selectedPairs, remoteResults
     lines.push(
       `Scope: ${diffSummary.baseDirectCount} -> ${diffSummary.headDirectCount} direct deps (${diffSummary.baseEntryCount} -> ${diffSummary.headEntryCount} entries) | ${diffSummary.upgraded.length} public upgrade(s) | ${diffSummary.excludedCount} non-public/excluded locally (never sent).`,
     );
+    const customUserCfgCount = diffSummary.excludedReasons?.custom_npm_userconfig ?? 0;
+    if (customUserCfgCount > 0) {
+      lines.push(
+        `Blocked ${customUserCfgCount} package change(s) because a custom npm userconfig env var (NPM_CONFIG_USERCONFIG or pnpm_config_userconfig) points outside ~/.npmrc. Unset it if this repo uses only public registries.`,
+      );
+    }
     const unprovenCount = diffSummary.excludedReasons?.unproven_public_registry ?? 0;
     if (unprovenCount > 0) {
       lines.push(
@@ -828,16 +867,23 @@ export async function executeReviewWorkflow(config, deps = {}) {
 
   if (config.pairArg) {
     const parsedPair = parsePairSpec(config.pairArg);
-    const policy = evaluatePairPolicy(parsedPair.name, allowSet, parsedPair.ecosystem, publicRegistry);
+    const regCfg = collectLocalRegistryConfigs({ lockfilePath });
+    const policy = evaluatePairPolicy(parsedPair.name, allowSet, parsedPair.ecosystem, publicRegistry, regCfg);
     if (!policy.allowed) {
       throw new Error(
-        policy.reason === "go_private_env"
-          ? "Go module in --pair matches GOPRIVATE/GONOPROXY/GONOSUMDB and cannot be transmitted."
-          : policy.reason === "scoped_requires_allowlist"
-            ? "Scoped package in --pair requires explicit consent via --allow <@scope/pkg>."
-            : policy.reason === "go_module_requires_allowlist"
-              ? "Go module in --pair requires explicit consent via --allow <module> or --public-registry."
-              : "Package in --pair is excluded by --allow.",
+        policy.reason === "custom_npm_userconfig"
+          ? "npm package in --pair is blocked because a custom npm userconfig env var (NPM_CONFIG_USERCONFIG / pnpm_config_userconfig) points outside ~/.npmrc."
+          : policy.reason === "npm_private_registry"
+            ? "npm package in --pair is blocked by private npm registry config (.npmrc / pnpm-workspace.yaml) or registry env vars."
+            : policy.reason === "pypi_private_registry"
+              ? "PyPI package in --pair is blocked by private pip/uv index config or env vars."
+              : policy.reason === "go_private_env"
+                ? "Go module in --pair is blocked by GOPRIVATE/GONOPROXY/GONOSUMDB/GOPROXY."
+                : policy.reason === "scoped_requires_allowlist"
+                  ? "Scoped package in --pair requires explicit consent via --allow <@scope/pkg>."
+                  : policy.reason === "go_module_requires_allowlist"
+                    ? "Go module in --pair requires explicit consent via --allow <module> or --public-registry."
+                    : "Package in --pair is excluded by --allow.",
       );
     }
     candidatePairs = [parsedPair];
@@ -863,7 +909,12 @@ export async function executeReviewWorkflow(config, deps = {}) {
     let newlyAddedLockfile = false;
     let deletedLockfile = false;
     if (!headExists && gitCommitExists(config.headRef) && baseExists) {
-      baseLock = parseAnyLockfile(readGitFileAtRef(config.baseRef, lockfilePath), kind, regCfg);
+      try {
+        baseLock = parseAnyLockfile(readGitFileAtRef(config.baseRef, lockfilePath), kind, regCfg);
+      } catch {
+        // Legacy lockfile formats (e.g. npm v1 or pnpm 5.4) deleted in a PR have 0 upgrades and should not fail CI.
+        baseLock = makeEmptyLockfile(kind, ecosystemForLockfileKind(kind));
+      }
       headLock = makeEmptyLockfile(kind, baseLock.ecosystem);
       deletedLockfile = true;
     } else if (!baseExists && gitCommitExists(config.baseRef) && headExists) {

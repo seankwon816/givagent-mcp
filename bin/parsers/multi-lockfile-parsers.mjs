@@ -3,6 +3,8 @@
 // Cargo.lock (cargo), and go.mod (go). Enforces 2 MiB size cap and strict public-registry
 // filtering so private/workspace/path/git packages never leave the local machine.
 
+import { homedir } from "node:os";
+import { resolve } from "node:path";
 import { isVerifiedPublicNpmScope } from "./public-scopes.mjs";
 
 export const MAX_LOCKFILE_BYTES = 2 * 1024 * 1024;
@@ -173,12 +175,30 @@ function parsePnpmWorkspaceRegistryYaml(text, state) {
   }
 }
 
+function isDefaultHomeNpmrcPath(rawPath, env) {
+  const trimmed = String(rawPath ?? "").trim();
+  if (!trimmed) return false;
+  const home =
+    (env && typeof env.HOME === "string" && env.HOME.trim()) ||
+    (env && typeof env.USERPROFILE === "string" && env.USERPROFILE.trim()) ||
+    homedir();
+  if (!home) return false;
+  const expanded =
+    trimmed === "~/.npmrc" || trimmed === "~\\.npmrc"
+      ? resolve(home, ".npmrc")
+      : resolve(trimmed);
+  const defaultHomeNpmrc = resolve(home, ".npmrc");
+  return process.platform === "win32"
+    ? expanded.toLowerCase() === defaultHomeNpmrc.toLowerCase()
+    : expanded === defaultHomeNpmrc;
+}
+
 export function parseNpmrcRegistryPolicy(
   npmrcTexts = [],
   env = typeof process !== "undefined" ? process.env : {},
   pnpmWorkspaceTexts = [],
 ) {
-  const state = { defaultRegistryPrivate: false, privateScopes: new Set() };
+  const state = { defaultRegistryPrivate: false, customUserconfigBlocked: false, privateScopes: new Set() };
 
   const inspectLine = (rawLine) => {
     const line = String(rawLine ?? "").split(/[;#]/)[0]?.trim() ?? "";
@@ -219,8 +239,12 @@ export function parseNpmrcRegistryPolicy(
       ) {
         state.defaultRegistryPrivate = true;
       } else if (lowerKey === "npm_config_userconfig" || lowerKey === "pnpm_config_userconfig") {
-        // Fail closed on custom external userconfig path without opening potentially secret-bearing files.
-        state.defaultRegistryPrivate = true;
+        // npm always injects npm_config_userconfig=<HOME>/.npmrc under npx/npm run; treat default home
+        // path as neutral without reading it, and fail closed on any custom external userconfig path.
+        if (!isDefaultHomeNpmrcPath(rawVal, env)) {
+          state.defaultRegistryPrivate = true;
+          state.customUserconfigBlocked = true;
+        }
       } else if (
         (lowerKey.startsWith("npm_config_@") || lowerKey.startsWith("pnpm_config_@")) &&
         (lowerKey.endsWith(":registry") || lowerKey.endsWith("_registry"))
@@ -546,7 +570,9 @@ export function parsePnpmLockfile(rawText, options = {}) {
           ? "workspace_or_link"
           : spec.startsWith("npm:")
             ? "npm_alias"
-            : "non_public_registry"
+            : hasPrivateNpmrc && !hasPrivateTarball && npmrcPolicy.customUserconfigBlocked
+              ? "custom_npm_userconfig"
+              : "non_public_registry"
         : !scopeAllowed
           ? "scoped_requires_allowlist"
           : !sem
@@ -603,7 +629,7 @@ export function parsePnpmLockfile(rawText, options = {}) {
             : {};
       for (const [importerKey, proj] of Object.entries(projects)) {
         if (!proj || typeof proj !== "object") continue;
-        for (const section of ["dependencies", "devDependencies"]) {
+        for (const section of ["dependencies", "devDependencies", "optionalDependencies"]) {
           const deps = proj[section];
           if (!deps || typeof deps !== "object" || Array.isArray(deps)) continue;
           for (const [pkgName, val] of Object.entries(deps)) {
@@ -655,7 +681,11 @@ export function parsePnpmLockfile(rawText, options = {}) {
           importerIndent = -1;
           sectionIndent = -1;
           depIndent = -1;
-          if (trimmed === "dependencies:" || trimmed === "devDependencies:") {
+          if (
+            trimmed === "dependencies:" ||
+            trimmed === "devDependencies:" ||
+            trimmed === "optionalDependencies:"
+          ) {
             inImporter = true;
             sectionIndent = 0;
             depIndent = -1;
@@ -682,7 +712,11 @@ export function parsePnpmLockfile(rawText, options = {}) {
         if (!inImporter) continue;
 
         if (sectionIndent === -1 || indent <= sectionIndent) {
-          if (trimmed === "dependencies:" || trimmed === "devDependencies:") {
+          if (
+            trimmed === "dependencies:" ||
+            trimmed === "devDependencies:" ||
+            trimmed === "optionalDependencies:"
+          ) {
             flushPkg();
             sectionIndent = indent;
             depIndent = -1;
@@ -926,17 +960,33 @@ const SAFE_PIP_REQUIREMENT_FLAGS_WITH_ARG = new Set([
 
 export function hasNonPublicPipConfigOrEnv(pipConfigTexts = [], env = typeof process !== "undefined" ? process.env : {}) {
   if (env && typeof env === "object") {
-    const noIdx = String(env.PIP_NO_INDEX ?? "").trim().toLowerCase();
-    if (noIdx && noIdx !== "0" && noIdx !== "false" && noIdx !== "no") return true;
+    for (const noIdxKey of ["PIP_NO_INDEX", "UV_NO_INDEX"]) {
+      const noIdx = String(env[noIdxKey] ?? "").trim().toLowerCase();
+      if (noIdx && noIdx !== "0" && noIdx !== "false" && noIdx !== "no") return true;
+    }
     if (String(env.PIP_FIND_LINKS ?? "").trim()) return true;
+    if (String(env.UV_FIND_LINKS ?? "").trim()) return true;
     if (String(env.PIP_TRUSTED_HOST ?? "").trim()) return true;
     // Fail closed on custom external pip config path without opening potentially secret-bearing files.
     if (String(env.PIP_CONFIG_FILE ?? "").trim()) return true;
-    for (const key of ["PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "PIP_PYPI_URL"]) {
+    for (const key of [
+      "PIP_INDEX_URL",
+      "PIP_EXTRA_INDEX_URL",
+      "PIP_PYPI_URL",
+      "UV_INDEX_URL",
+      "UV_DEFAULT_INDEX",
+      "UV_EXTRA_INDEX_URL",
+      "UV_INDEX",
+    ]) {
       const val = String(env[key] ?? "").trim();
       if (!val) continue;
-      for (const u of val.split(/\s+/).filter(Boolean)) {
-        if (!isStrictPublicPypiSimpleUrl(u)) return true;
+      for (const rawEntry of val.split(/[\s,]+/).filter(Boolean)) {
+        const eqIdx = rawEntry.indexOf("=");
+        const candidateUrl =
+          key === "UV_INDEX" && eqIdx > 0 && !rawEntry.slice(0, eqIdx).includes("://")
+            ? rawEntry.slice(eqIdx + 1)
+            : rawEntry;
+        if (!isStrictPublicPypiSimpleUrl(candidateUrl)) return true;
       }
     }
   }
@@ -945,10 +995,11 @@ export function hasNonPublicPipConfigOrEnv(pipConfigTexts = [], env = typeof pro
     for (const rawLine of text.replace(/\r\n/g, "\n").split("\n")) {
       const line = rawLine.split(/[;#]/)[0]?.trim() ?? "";
       if (!line || line.startsWith("[")) continue;
-      const eq = line.indexOf("=");
-      if (eq <= 0) continue;
-      const k = line.slice(0, eq).trim().toLowerCase();
-      const v = line.slice(eq + 1).trim();
+      // Python configparser supports both '=' and ':' delimiters as well as '_' and '-' option names.
+      const sepIdx = line.search(/[=:]/);
+      if (sepIdx <= 0) continue;
+      const k = line.slice(0, sepIdx).trim().toLowerCase().replace(/_/g, "-");
+      const v = line.slice(sepIdx + 1).trim();
       if (k === "no-index" && v && v.toLowerCase() !== "false" && v !== "0") return true;
       if (k === "find-links" || k === "trusted-host") return true;
       if (k === "index-url" || k === "extra-index-url" || k === "pypi-url") {
@@ -1272,8 +1323,43 @@ function matchGoPrefixPattern(rawPattern, modPath) {
   return true;
 }
 
+function isStrictPublicGoProxyUrl(rawUrl) {
+  const cleaned = unquoteScalar(String(rawUrl ?? "")).trim();
+  if (!cleaned) return false;
+  try {
+    const u = new URL(cleaned);
+    return (
+      u.protocol === "https:" &&
+      u.hostname.toLowerCase() === "proxy.golang.org" &&
+      u.port === "" &&
+      u.username === "" &&
+      u.password === "" &&
+      (u.pathname === "" || u.pathname === "/") &&
+      u.search === "" &&
+      u.hash === ""
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function isGoModulePrivateByEnv(modPath, env = typeof process !== "undefined" ? process.env : {}) {
   if (!env || typeof env !== "object") return false;
+  const rawProxy = typeof env.GOPROXY === "string" ? env.GOPROXY.trim() : "";
+  if (rawProxy) {
+    const tokens = rawProxy.split(/[,|]/).map((s) => s.trim()).filter(Boolean);
+    if (tokens.length > 0) {
+      let sawNonOff = false;
+      for (const tok of tokens) {
+        const lower = tok.toLowerCase();
+        if (lower === "off") continue;
+        sawNonOff = true;
+        if (lower === "direct") continue;
+        if (!isStrictPublicGoProxyUrl(tok)) return true;
+      }
+      if (!sawNonOff) return true;
+    }
+  }
   for (const key of ["GOPRIVATE", "GONOPROXY", "GONOSUMDB"]) {
     const raw = env[key];
     if (typeof raw !== "string" || !raw.trim()) continue;
