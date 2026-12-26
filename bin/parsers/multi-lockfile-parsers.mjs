@@ -220,7 +220,12 @@ export function parseNpmrcRegistryPolicy(
   env = typeof process !== "undefined" ? process.env : {},
   pnpmWorkspaceTexts = [],
 ) {
-  const state = { defaultRegistryPrivate: false, customUserconfigBlocked: false, privateScopes: new Set() };
+  const state = {
+    defaultRegistryPrivate: false,
+    customUserconfigBlocked: false,
+    customGlobalconfigBlocked: false,
+    privateScopes: new Set(),
+  };
 
   const inspectLine = (rawLine) => {
     const line = String(rawLine ?? "").split(/[;#]/)[0]?.trim() ?? "";
@@ -271,7 +276,7 @@ export function parseNpmrcRegistryPolicy(
         // npm injects npm_config_globalconfig=<global_prefix>/etc/npmrc under npx; fail closed on custom paths.
         if (!isDefaultNpmGlobalConfigPath(rawVal, env)) {
           state.defaultRegistryPrivate = true;
-          state.customUserconfigBlocked = true;
+          state.customGlobalconfigBlocked = true;
         }
       } else if (
         (lowerKey.startsWith("npm_config_@") || lowerKey.startsWith("pnpm_config_@")) &&
@@ -598,9 +603,11 @@ export function parsePnpmLockfile(rawText, options = {}) {
           ? "workspace_or_link"
           : spec.startsWith("npm:")
             ? "npm_alias"
-            : hasPrivateNpmrc && !hasPrivateTarball && npmrcPolicy.customUserconfigBlocked
-              ? "custom_npm_userconfig"
-              : "non_public_registry"
+            : hasPrivateNpmrc && !hasPrivateTarball && npmrcPolicy.customGlobalconfigBlocked && !npmrcPolicy.customUserconfigBlocked
+              ? "custom_npm_globalconfig"
+              : hasPrivateNpmrc && !hasPrivateTarball && npmrcPolicy.customUserconfigBlocked
+                ? "custom_npm_userconfig"
+                : "non_public_registry"
         : !scopeAllowed
           ? "scoped_requires_allowlist"
           : !sem
@@ -1033,7 +1040,7 @@ function extractTomlQuotedStrings(rawVal) {
   return out;
 }
 
-function countTomlBracketDelta(rawLine) {
+function countTomlDelimDelta(rawLine) {
   let delta = 0;
   let quote = null;
   let escaped = false;
@@ -1046,10 +1053,72 @@ function countTomlBracketDelta(rawLine) {
       continue;
     }
     if (ch === '"' || ch === "'") quote = ch;
-    else if (ch === "[") delta += 1;
-    else if (ch === "]") delta -= 1;
+    else if (ch === "[" || ch === "{") delta += 1;
+    else if (ch === "]" || ch === "}") delta -= 1;
   }
   return delta;
+}
+
+function splitTopLevelTomlComma(inner) {
+  const parts = [];
+  let cur = "";
+  let depth = 0;
+  let quote = null;
+  let escaped = false;
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (quote) {
+      cur += ch;
+      if (escaped) escaped = false;
+      else if (ch === "\\" && quote === '"') escaped = true;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      cur += ch;
+    } else if (ch === "[" || ch === "{") {
+      depth += 1;
+      cur += ch;
+    } else if (ch === "]" || ch === "}") {
+      depth -= 1;
+      cur += ch;
+    } else if (ch === "," && depth === 0) {
+      if (cur.trim()) parts.push(cur.trim());
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.trim()) parts.push(cur.trim());
+  return parts;
+}
+
+function hasNonPublicUvInlineIndexValue(rawVal) {
+  const trimmed = rawVal.trim();
+  const items =
+    trimmed.startsWith("[") && trimmed.endsWith("]")
+      ? splitTopLevelTomlComma(trimmed.slice(1, -1))
+      : [trimmed];
+  for (const item of items) {
+    const t = item.trim();
+    if (t.startsWith("{") && t.endsWith("}")) {
+      for (const pair of splitTopLevelTomlComma(t.slice(1, -1))) {
+        const eq = pair.indexOf("=");
+        if (eq <= 0) continue;
+        const k = pair.slice(0, eq).trim().toLowerCase().replace(/_/g, "-").replace(/["'\s]/g, "");
+        const v = pair.slice(eq + 1).trim();
+        if (k === "url") {
+          const urls = extractTomlQuotedStrings(v);
+          if (urls.some((u) => !isStrictPublicPypiSimpleUrl(u))) return true;
+        }
+      }
+    } else {
+      const urls = extractTomlQuotedStrings(t);
+      if (urls.some((u) => !isStrictPublicPypiSimpleUrl(u))) return true;
+    }
+  }
+  return false;
 }
 
 function hasNonPublicUvConfigTexts(uvConfigTexts = []) {
@@ -1061,32 +1130,51 @@ function hasNonPublicUvConfigTexts(uvConfigTexts = []) {
     let section = "";
     let pendingKey = null;
     let pendingVal = "";
-    let bracketDepth = 0;
+    let delimDepth = 0;
 
-    const inspectUvKeyVal = (rawKey, rawVal, curSection) => {
-      const key = rawKey.trim().toLowerCase().replace(/_/g, "-");
+    const inspectUvOptionPath = (uvPath, rawVal) => {
       const val = rawVal.trim();
-      const inUvSection = isPyproject
-        ? curSection === "tool.uv" || curSection === "tool.uv.pip" || curSection === "tool.uv.index"
-        : curSection === "" || curSection === "pip" || curSection === "index" || curSection === "uv";
-      const isDottedUvKey = isPyproject && (key.startsWith("tool.uv.") || key.startsWith("tool.uv.pip."));
-      if (!inUvSection && !isDottedUvKey) return false;
+      if (val.startsWith("{") && val.endsWith("}") && (uvPath === "" || uvPath === "pip")) {
+        for (const pair of splitTopLevelTomlComma(val.slice(1, -1))) {
+          const eq = pair.indexOf("=");
+          if (eq <= 0) continue;
+          const subKey = pair.slice(0, eq).trim().toLowerCase().replace(/_/g, "-").replace(/["'\s]/g, "");
+          const subVal = pair.slice(eq + 1).trim();
+          const subPath = uvPath ? `${uvPath}.${subKey}` : subKey;
+          if (inspectUvOptionPath(subPath, subVal)) return true;
+        }
+        return false;
+      }
 
-      const leafKey = isDottedUvKey ? key.slice(key.lastIndexOf(".") + 1) : key;
-      const isIndexSection = isPyproject ? curSection === "tool.uv.index" : curSection === "index";
+      if (uvPath === "index" || uvPath === "pip.index") {
+        return hasNonPublicUvInlineIndexValue(val);
+      }
 
-      if (leafKey === "no-index" && val.toLowerCase() === "true") return true;
-      if (leafKey === "find-links" && extractTomlQuotedStrings(val).length > 0) return true;
+      const norm = uvPath.startsWith("pip.") ? uvPath.slice("pip.".length) : uvPath;
+      if (norm === "no-index" && val.toLowerCase() === "true") return true;
+      if (norm === "find-links" && extractTomlQuotedStrings(val).length > 0) return true;
       if (
-        leafKey === "index-url" ||
-        leafKey === "default-index" ||
-        leafKey === "extra-index-url" ||
-        (isIndexSection && leafKey === "url")
+        norm === "index-url" ||
+        norm === "default-index" ||
+        norm === "extra-index-url" ||
+        norm === "index.url"
       ) {
         const urls = extractTomlQuotedStrings(val);
         if (urls.some((u) => !isStrictPublicPypiSimpleUrl(u))) return true;
       }
       return false;
+    };
+
+    const inspectUvKeyVal = (rawKey, rawVal, curSection) => {
+      const key = rawKey.trim().toLowerCase().replace(/_/g, "-").replace(/["'\s]/g, "");
+      const fullPath = curSection ? `${curSection}.${key}` : key;
+      if (isPyproject) {
+        if (fullPath === "tool.uv") return inspectUvOptionPath("", rawVal);
+        if (!fullPath.startsWith("tool.uv.")) return false;
+        return inspectUvOptionPath(fullPath.slice("tool.uv.".length), rawVal);
+      }
+      const uvPath = fullPath.startsWith("uv.") ? fullPath.slice("uv.".length) : fullPath;
+      return inspectUvOptionPath(uvPath, rawVal);
     };
 
     for (const rawLine of text.replace(/\r\n/g, "\n").split("\n")) {
@@ -1095,12 +1183,12 @@ function hasNonPublicUvConfigTexts(uvConfigTexts = []) {
 
       if (pendingKey !== null) {
         pendingVal += ` ${code}`;
-        bracketDepth += countTomlBracketDelta(code);
-        if (bracketDepth <= 0) {
+        delimDepth += countTomlDelimDelta(code);
+        if (delimDepth <= 0) {
           if (inspectUvKeyVal(pendingKey, pendingVal, section)) return true;
           pendingKey = null;
           pendingVal = "";
-          bracketDepth = 0;
+          delimDepth = 0;
         }
         continue;
       }
@@ -1118,11 +1206,11 @@ function hasNonPublicUvConfigTexts(uvConfigTexts = []) {
       if (eqIdx <= 0) continue;
       const k = code.slice(0, eqIdx).trim();
       const v = code.slice(eqIdx + 1).trim();
-      const delta = countTomlBracketDelta(v);
+      const delta = countTomlDelimDelta(v);
       if (delta > 0) {
         pendingKey = k;
         pendingVal = v;
-        bracketDepth = delta;
+        delimDepth = delta;
       } else if (inspectUvKeyVal(k, v, section)) {
         return true;
       }
@@ -1172,6 +1260,7 @@ export function hasNonPublicPipConfigOrEnv(
   for (const text of Array.isArray(pipConfigTexts) ? pipConfigTexts : []) {
     if (typeof text !== "string") continue;
     let curKey = null;
+    let curKeyIndent = -1;
     let curValParts = [];
 
     const flushPipOption = () => {
@@ -1179,6 +1268,7 @@ export function hasNonPublicPipConfigOrEnv(
       const k = curKey;
       const v = curValParts.join(" ").trim();
       curKey = null;
+      curKeyIndent = -1;
       curValParts = [];
       if (k === "no-index" && v && v.toLowerCase() !== "false" && v !== "0") return true;
       if (k === "find-links" || k === "trusted-host") return true;
@@ -1193,12 +1283,14 @@ export function hasNonPublicPipConfigOrEnv(
       const withoutComment = rawLine.split(/[;#]/)[0] ?? "";
       const trimmed = withoutComment.trim();
       if (!trimmed) continue;
+      const indent = rawLine.length - rawLine.trimStart().length;
       if (trimmed.startsWith("[")) {
         if (flushPipOption()) return true;
         continue;
       }
-      // Python configparser multiline continuation: indented lines append to the previous option's value.
-      if ((rawLine.startsWith(" ") || rawLine.startsWith("\t")) && curKey) {
+      // Python configparser multiline continuation: only lines indented MORE deeply than the
+      // preceding option line append to its value (equally indented lines start a new option).
+      if (curKey && indent > curKeyIndent) {
         curValParts.push(trimmed);
         continue;
       }
@@ -1207,6 +1299,7 @@ export function hasNonPublicPipConfigOrEnv(
       const sepIdx = trimmed.search(/[=:]/);
       if (sepIdx <= 0) continue;
       curKey = trimmed.slice(0, sepIdx).trim().toLowerCase().replace(/_/g, "-");
+      curKeyIndent = indent;
       const firstVal = trimmed.slice(sepIdx + 1).trim();
       curValParts = firstVal ? [firstVal] : [];
     }

@@ -24,7 +24,7 @@ inputs:
     required: false
     default: ""
   public_registry:
-    description: Set to true to declare this repository uses only public registries for lockfiles without per-package registry URLs (pnpm-lock.yaml, requirements.txt, go.mod). Private config, env vars, and local/VCS entries always override this setting.
+    description: Set to true to declare this repository uses only public registries for lockfiles without per-package registry URLs (pnpm-lock.yaml, requirements.txt, go.mod). Detected repo-local private config, registry env vars, and local/VCS entries override this setting.
     required: false
     default: "false"
   max_pairs:

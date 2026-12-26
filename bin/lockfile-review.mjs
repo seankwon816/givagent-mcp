@@ -4,7 +4,7 @@
 // public registry exact version pairs to GivAgent /mcp/readonly (0 calls on clean PRs).
 
 import { execFileSync } from "node:child_process";
-import { appendFileSync, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import {
@@ -83,7 +83,12 @@ function evaluatePairPolicy(name, allowSet, ecosystem = "npm", publicRegistry = 
     if (npmrcPolicy.defaultRegistryPrivate || (scope !== null && npmrcPolicy.privateScopes.has(scope))) {
       return {
         allowed: false,
-        reason: npmrcPolicy.customUserconfigBlocked ? "custom_npm_userconfig" : "npm_private_registry",
+        reason:
+          npmrcPolicy.customGlobalconfigBlocked && !npmrcPolicy.customUserconfigBlocked
+            ? "custom_npm_globalconfig"
+            : npmrcPolicy.customUserconfigBlocked
+              ? "custom_npm_userconfig"
+              : "npm_private_registry",
       };
     }
   }
@@ -398,13 +403,20 @@ export function diffDirectLockfileVersions(baseLock, headLock, options = {}) {
           }
           continue;
         }
-        // Single workspace member consolidating multiple versions of the same package into 1 remaining version.
+        // Single workspace member consolidating multiple versions of the same package into fewer remaining versions.
         const ownerBaseAll = baseAllByOwner.get(owner) ?? [];
         const ownerHeadAll = headAllByOwner.get(owner) ?? [];
-        if (ownerBaseAll.length > 1 && ownerHeadAll.length === 1) {
-          const singleHead = ownerHeadAll[0];
+        if (ownerBaseAll.length > 1 && ownerHeadAll.length >= 1 && ownerHeadAll.length < ownerBaseAll.length) {
+          const sortedHeads = [...ownerHeadAll].sort((a, b) =>
+            a.stableSemver && b.stableSemver ? compareStableVersion(a.stableSemver, b.stableSemver) : 0,
+          );
           for (const bEntry of bList) {
-            compareTrackPair(bEntry, singleHead);
+            if (!bEntry.stableSemver) continue;
+            const targetHead =
+              sortedHeads.length === 1
+                ? sortedHeads[0]
+                : sortedHeads.find((h) => h.stableSemver && compareStableVersion(h.stableSemver, bEntry.stableSemver) > 0) ?? null;
+            if (targetHead) compareTrackPair(bEntry, targetHead);
           }
         }
       }
@@ -555,19 +567,28 @@ function gitPathExistsAtRef(ref, relPath) {
   }
 }
 
+function safeRealPath(p) {
+  const resolved = resolve(p);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
 function findGitTopLevelDir(startDir) {
   try {
     const out = execFileSync("git", ["-C", startDir, "rev-parse", "--show-toplevel"], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
     }).trim();
-    return out ? resolve(out) : null;
+    return out ? safeRealPath(out) : null;
   } catch {
     return null;
   }
 }
 
-function collectAncestorDirs(startDir, homeDir) {
+function collectAncestorDirs(startDir, homeDirReal) {
   const dirs = [];
   let cur = resolve(startDir);
   if (!existsSync(cur)) {
@@ -582,10 +603,11 @@ function collectAncestorDirs(startDir, homeDir) {
       }
     }
   }
+  cur = safeRealPath(cur);
   const gitRoot = existsSync(cur) ? findGitTopLevelDir(cur) : null;
   const maxSteps = gitRoot ? 24 : 10;
   for (let i = 0; i < maxSteps; i += 1) {
-    if (cur === homeDir && cur !== gitRoot) break;
+    if (cur === homeDirReal && cur !== gitRoot) break;
     dirs.push(cur);
     if (gitRoot && cur === gitRoot) break;
     const parent = dirname(cur);
@@ -601,14 +623,14 @@ function collectLocalRegistryConfigs({ lockfilePath, baseFile, headFile, baseRef
   const pipConfigTexts = [];
   const uvConfigTexts = [];
   const seenFiles = new Set();
-  const homeDir = resolve(homedir());
-  const homeNpmrc = resolve(homeDir, ".npmrc");
+  const homeDirReal = safeRealPath(homedir());
+  const homeNpmrcReal = resolve(homeDirReal, ".npmrc");
   const addDiskFile = (filePath, target, transform = null) => {
     if (!filePath) return;
-    const abs = resolve(filePath);
-    if (abs === homeNpmrc || seenFiles.has(abs)) return;
-    seenFiles.add(abs);
-    const txt = readOptionalBoundedFile(abs);
+    const absReal = safeRealPath(filePath);
+    if (absReal === homeNpmrcReal || dirname(absReal) === homeDirReal || seenFiles.has(absReal)) return;
+    seenFiles.add(absReal);
+    const txt = readOptionalBoundedFile(absReal);
     if (txt) target.push(transform ? transform(txt) : txt);
   };
 
@@ -618,10 +640,10 @@ function collectLocalRegistryConfigs({ lockfilePath, baseFile, headFile, baseRef
     if (typeof p === "string" && p.trim()) seedDirs.push(dirname(p));
   }
   for (const seed of seedDirs) {
-    for (const anc of collectAncestorDirs(seed, homeDir)) dirs.add(anc);
+    for (const anc of collectAncestorDirs(seed, homeDirReal)) dirs.add(anc);
   }
   for (const dir of dirs) {
-    if (dir === homeDir) continue;
+    if (dir === homeDirReal) continue;
     addDiskFile(join(dir, ".npmrc"), npmrcTexts);
     addDiskFile(join(dir, "pnpm-workspace.yaml"), pnpmWorkspaceTexts);
     addDiskFile(join(dir, "pip.conf"), pipConfigTexts);
@@ -716,7 +738,7 @@ export async function queryGivAgentVersionDiff(pair, options = {}) {
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json, text/event-stream",
-        "User-Agent": "givagent-mcp-review/5.4.5 (+ci)",
+        "User-Agent": "givagent-mcp-review/5.4.6 (+ci)",
         "X-GivAgent-Surface": "ci-review",
       },
       body: JSON.stringify({
@@ -794,7 +816,7 @@ export function buildReviewSarif({ lockfilePath, attentionSignals }) {
         tool: {
           driver: {
             name: "GivAgent PR Dependency Review",
-            version: "5.4.5",
+            version: "5.4.6",
             informationUri: "https://givagent.io",
           },
         },
@@ -826,10 +848,16 @@ export function renderReviewMarkdown({ diffSummary, selectedPairs, remoteResults
         `Blocked ${customUserCfgCount} package change(s) because a custom npm userconfig env var (NPM_CONFIG_USERCONFIG or pnpm_config_userconfig) points outside ~/.npmrc. Unset it if this repo uses only public registries.`,
       );
     }
+    const customGlobalCfgCount = diffSummary.excludedReasons?.custom_npm_globalconfig ?? 0;
+    if (customGlobalCfgCount > 0) {
+      lines.push(
+        `Blocked ${customGlobalCfgCount} package change(s) because a custom npm globalconfig env var (NPM_CONFIG_GLOBALCONFIG or pnpm_config_globalconfig) points outside the default system npmrc path. Unset it if this repo uses only public registries.`,
+      );
+    }
     const unprovenCount = diffSummary.excludedReasons?.unproven_public_registry ?? 0;
     if (unprovenCount > 0) {
       lines.push(
-        `Skipped ${unprovenCount} package change(s) because ${lockKind} does not record per-package public registry URLs. If this repo uses only public registries, pass \`--public-registry\` (CLI) or set \`public_registry: true\` (GitHub Action), or opt in per package with \`--allow <pkg>\` / \`allow_packages\`. Private config, env vars, and local/VCS entries always override these options.`,
+        `Skipped ${unprovenCount} package change(s) because ${lockKind} does not record per-package public registry URLs. If this repo uses only public registries, pass \`--public-registry\` (CLI) or set \`public_registry: true\` (GitHub Action), or opt in per package with \`--allow <pkg>\` / \`allow_packages\`. Detected repo-local private config, registry env vars, and local/VCS entries override these options.`,
       );
     }
     if (diffSummary.multiMajorCoexistence.length > 0) {
@@ -953,9 +981,11 @@ export async function executeReviewWorkflow(config, deps = {}) {
     const policy = evaluatePairPolicy(parsedPair.name, allowSet, parsedPair.ecosystem, publicRegistry, regCfg);
     if (!policy.allowed) {
       throw new Error(
-        policy.reason === "custom_npm_userconfig"
-          ? "npm package in --pair is blocked because a custom npm userconfig env var (NPM_CONFIG_USERCONFIG / pnpm_config_userconfig) points outside ~/.npmrc."
-          : policy.reason === "npm_private_registry"
+        policy.reason === "custom_npm_globalconfig"
+          ? "npm package in --pair is blocked because a custom npm globalconfig env var (NPM_CONFIG_GLOBALCONFIG / pnpm_config_globalconfig) points outside the default system npmrc path."
+          : policy.reason === "custom_npm_userconfig"
+            ? "npm package in --pair is blocked because a custom npm userconfig env var (NPM_CONFIG_USERCONFIG / pnpm_config_userconfig) points outside ~/.npmrc."
+            : policy.reason === "npm_private_registry"
             ? "npm package in --pair is blocked by private npm registry config (.npmrc / pnpm-workspace.yaml) or registry env vars."
             : policy.reason === "pypi_private_registry"
               ? "PyPI package in --pair is blocked by private pip/uv index config or env vars."
