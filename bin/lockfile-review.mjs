@@ -731,6 +731,7 @@ export async function queryGivAgentVersionDiff(pair, options = {}) {
   const eco = pair.ecosystem ?? "npm";
   const endpoint = options.endpoint ?? DEFAULT_READONLY_ENDPOINT;
   const fetchFn = options.fetchFn ?? fetch;
+  const surface = options.surfaceHeader || "ci-cli-review";
   let res;
   try {
     res = await fetchFn(endpoint, {
@@ -738,8 +739,8 @@ export async function queryGivAgentVersionDiff(pair, options = {}) {
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json, text/event-stream",
-        "User-Agent": "givagent-mcp-review/5.4.6 (+ci)",
-        "X-GivAgent-Surface": "ci-review",
+        "User-Agent": surface === "ci-github-action" ? "givagent-gh-action/5.4.7 (+ci)" : "givagent-mcp-review/5.4.7 (+ci)",
+        "X-GivAgent-Surface": surface,
       },
       body: JSON.stringify({
         jsonrpc: "2.0",
@@ -816,7 +817,7 @@ export function buildReviewSarif({ lockfilePath, attentionSignals }) {
         tool: {
           driver: {
             name: "GivAgent PR Dependency Review",
-            version: "5.4.6",
+            version: "5.4.7",
             informationUri: "https://givagent.io",
           },
         },
@@ -1062,7 +1063,11 @@ export async function executeReviewWorkflow(config, deps = {}) {
       const cacheKey = `${eco}:${pair.name}@${pair.fromVersion}->${pair.toVersion}`;
       let res = runCache.get(cacheKey);
       if (!res) {
-        res = await queryGivAgentVersionDiff(pair, { endpoint: config.endpoint, fetchFn: deps.fetchFn });
+        res = await queryGivAgentVersionDiff(pair, {
+          endpoint: config.endpoint,
+          fetchFn: deps.fetchFn,
+          surfaceHeader: config.surfaceHeader,
+        });
         runCache.set(cacheKey, res);
       }
       if (!res.ok) {
@@ -1093,6 +1098,59 @@ export async function executeReviewWorkflow(config, deps = {}) {
     failedLookups,
     markdown,
   };
+}
+
+export async function runSelfCheckVerify(baseUrl = "https://givagent.io", version = "5.4.7", deps = {}) {
+  const fetchFn = deps.fetchFn ?? fetch;
+  const endpoint = `${baseUrl.replace(/\/+$/, "")}/mcp/readonly`;
+  const checks = [
+    {
+      label: "error-code diagnostic (ERR_REQUIRE_ESM)",
+      tool: "find_for_task",
+      args: { task: "Why does Node.js return ERR_REQUIRE_ESM?" },
+      match: (t) => t.includes("ERR_REQUIRE_ESM"),
+    },
+    {
+      label: "two-version diff (npm:vite 6.3.5 -> 7.3.5)",
+      tool: "lookup_facts",
+      args: { names: ["npm:vite@6.3.5", "npm:vite@7.3.5"], fields: ["diff"] },
+      match: (t) => t.includes("6.3.5") && t.includes("7.3.5"),
+    },
+  ];
+  let failures = 0;
+  for (const c of checks) {
+    const started = Date.now();
+    try {
+      const res = await fetchFn(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          "User-Agent": `givagent-self-check/${version}`,
+          "X-GivAgent-Surface": "cli-self-check",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: c.tool, arguments: c.args } }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      const ms = Date.now() - started;
+      if (!res.ok) {
+        console.log(`FAIL ${c.label} (${ms}ms) [HTTP ${res.status}]`);
+        failures += 1;
+        continue;
+      }
+      const raw = await res.text();
+      const dataLine = raw.split("\n").find((l) => l.startsWith("data:"));
+      const parsed = JSON.parse(dataLine ? dataLine.slice(5).trim() : raw);
+      const text = parsed?.result?.content?.[0]?.text ?? "";
+      const passed = !parsed?.error && !parsed?.result?.isError && c.match(text);
+      console.log(`${passed ? "PASS" : "FAIL"} ${c.label} (${ms}ms)${passed ? "" : " [unexpected response]"}`);
+      if (!passed) failures += 1;
+    } catch (err) {
+      console.log(`FAIL ${c.label} [${err instanceof Error ? err.message : String(err)}]`);
+      failures += 1;
+    }
+  }
+  return failures === 0 ? 0 : 1;
 }
 
 function printReviewHelp() {

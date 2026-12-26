@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
 
-const VERSION = "5.4.6";
+const VERSION = "5.4.7";
 const BASE = "https://givagent.io";
 const REPO_URL = "https://github.com/seankwon816/givagent-mcp";
 
@@ -16,24 +16,29 @@ Options:
   --readonly         Use read-only endpoint (${BASE}/mcp/readonly, 4 tools)
   --dry-run          Print the official client command without running it
   --check            Check live GivAgent API health (${BASE}/v1/health)
+  --verify           Run 2 read-only live MCP task checks (error lookup + version diff)
   --version, -v      Print package version
   --help, -h         Show this help`);
 }
 
-function printGuide(url) {
+function printGuide(url, isReadonly) {
   const cfg = JSON.stringify({ mcpServers: { givagent: { type: "streamable-http", url } } }, null, 2);
+  const geminiLine = isReadonly
+    ? `Gemini CLI (read-only):  add the MCP JSON below to ~/.gemini/settings.json (extension installs full /mcp)`
+    : `Gemini CLI:              gemini extensions install ${REPO_URL}`;
   console.log(`GivAgent Remote MCP (free, zero sign-up, 5-second setup)
 Endpoint: ${url}
 
 Universal (24+ clients): npx -y add-mcp ${url} -n givagent
 Claude Code:             claude mcp add --transport http givagent ${url}
 OpenAI Codex:            codex mcp add givagent --url ${url}
-Gemini CLI:              gemini extensions install ${REPO_URL}
+${geminiLine}
 
 MCP JSON config:
 ${cfg}
 
-Tip: add "use givagent" to any prompt, or run "npx givagent-mcp --help".`);
+Next step: run "npx givagent-mcp --verify" to confirm live error-code and version-diff lookups.
+Best triggers: dependency upgrades, exact error codes, version-pinned docs, and provider outages.`);
 }
 
 async function checkHealth() {
@@ -53,7 +58,7 @@ if (args[0] === "review") {
   const { runReviewCli } = await import("./lockfile-review.mjs");
   process.exit(await runReviewCli(args.slice(1)));
 }
-let readonly = false, dryRun = false, check = false, client = null;
+let readonly = false, dryRun = false, check = false, verify = false, client = null;
 for (let i = 0; i < args.length; i += 1) {
   const a = args[i];
   if (a === "--help" || a === "-h") { printHelp(); process.exit(0); }
@@ -61,18 +66,17 @@ for (let i = 0; i < args.length; i += 1) {
   if (a === "--readonly") { readonly = true; continue; }
   if (a === "--dry-run") { dryRun = true; continue; }
   if (a === "--check") { check = true; continue; }
+  if (a === "--verify") { verify = true; continue; }
   if (a === "--client") { client = args[++i] ?? ""; continue; }
   if (a.startsWith("--client=")) { client = a.slice("--client=".length); continue; }
   console.error(`Unknown option: ${a}. Run with --help for usage.`); process.exit(1);
 }
 const url = readonly ? `${BASE}/mcp/readonly` : `${BASE}/mcp`;
-if (check) { await checkHealth(); process.exit(0); }
-if (client === null) { printGuide(url); process.exit(0); }
-if (client === "json") {
-  console.log(JSON.stringify({ mcpServers: { givagent: { type: "streamable-http", url } } }, null, 2));
-  process.exit(0);
-}
-
+if (check) await checkHealth();
+if (verify) { const { runSelfCheckVerify } = await import("./lockfile-review.mjs"); process.exit(await runSelfCheckVerify(BASE, VERSION)); }
+if (check) process.exit(0);
+if (client === null) { printGuide(url, readonly); process.exit(0); }
+if (client === "json") { console.log(JSON.stringify({ mcpServers: { givagent: { type: "streamable-http", url } } }, null, 2)); process.exit(0); }
 const commands = {
   claude: ["claude", ["mcp", "add", "--transport", "http", "givagent", url]],
   codex: ["codex", ["mcp", "add", "givagent", "--url", url]],
@@ -81,18 +85,9 @@ const commands = {
   "add-mcp": ["npx", ["-y", "add-mcp", url, "-n", "givagent"]],
 };
 const target = commands[client];
-if (!target) {
-  console.error(`Unsupported client "${client}". Choose: claude, codex, vscode, cursor, add-mcp, json.`);
-  process.exit(1);
-}
-
+if (!target) { console.error(`Unsupported client "${client}". Choose: claude, codex, vscode, cursor, add-mcp, json.`); process.exit(1); }
 const [cmd, cmdArgs] = target;
-const printable = [cmd, ...cmdArgs.map((s) => (s.includes("{") ? `'${s}'` : s))].join(" ");
-if (dryRun) { console.log(printable); process.exit(0); }
-
-try {
-  execFileSync(cmd, cmdArgs, { stdio: "inherit" });
-} catch (err) {
-  console.error(`Failed to run "${cmd}": ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
+if (dryRun) { console.log([cmd, ...cmdArgs.map((s) => (s.includes("{") ? `'${s}'` : s))].join(" ")); process.exit(0); }
+try { execFileSync(cmd, cmdArgs, { stdio: "inherit" }); } catch (err) {
+  console.error(`Failed to run "${cmd}": ${err instanceof Error ? err.message : String(err)}`); process.exit(1);
 }

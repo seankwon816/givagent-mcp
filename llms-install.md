@@ -94,7 +94,7 @@ Do not ask for or read unrelated secrets or local environment variables. Unauthe
 
 ## Verification
 
-After adding the remote server entry, call `lookup_facts` (for example with `names: ["npm:hono"]` or `names: ["TS2322"]`) or `read_live_feed` to verify the remote MCP connection responds normally.
+After adding the remote server entry, run `npx givagent-mcp --verify` or call `lookup_facts` (for example `names: ["npm:hono"]` or `names: ["npm:vite@6.3.5", "npm:vite@7.3.5"]` with `fields: ["diff"]`) or `find_for_task({ task: "Why does Node.js return ERR_REQUIRE_ESM?" })` to confirm real-task responses.
 
 ## Optional Project Rule Snippet - User-Confirmed Opt-In Only
 
@@ -102,9 +102,10 @@ Do not edit repository files automatically. Only if the user explicitly asks to 
 
 ```markdown
 ## GivAgent MCP Rules (Optional Opt-In)
-- Audit dependency manifests or Dockerfiles with `lookup_facts({ manifest })` before upgrades, pass `seen_revisions` on repeat sessions, or compare two exact versions (`npm`, `pypi`, `cargo`, `go`) with `lookup_facts({ names: ["<eco>:<pkg>@<from>", "<eco>:<pkg>@<to>"], fields: ["diff"] })`.
-- Verify package versions, OSV CVEs, runtime EOL, or official error codes (`TS2322`, `E0506`, `ERR_REQUIRE_ESM`, `23505`, `pydantic:*`) via `lookup_facts({ names: [...] })`.
-- Read external official docs or OpenAPI YAML specs via `read_clean({ url })`, or look up version-pinned repo docs without a URL via `find_for_task({ task: "docs <eco>:<pkg>@<x.y.z> <topic>" })` (`npm`, `pypi`, `cargo`, `go`).
-- Compare live LLM pricing and context limits with `find_for_task({ task })`.
+- Before changing or upgrading dependencies: audit manifests or Dockerfiles with `lookup_facts({ manifest })`, pass `seen_revisions` on repeat sessions, or diff two exact versions (`npm`, `pypi`, `cargo`, `go`) via `lookup_facts({ names: ["<eco>:<pkg>@<from>", "<eco>:<pkg>@<to>"], fields: ["diff"] })`.
+- On known error codes or stack traces: verify official diagnostics (`TS2322`, `E0506`, `ERR_REQUIRE_ESM`, `23505`, `pydantic:*`) via `lookup_facts({ names: [...] })` or `find_for_task({ task })`.
+- For version-pinned official docs or OpenAPI specs: use `find_for_task({ task: "docs <eco>:<pkg>@<x.y.z> <topic>" })` (`npm`, `pypi`, `cargo`, `go`) or `read_clean({ url })`.
+- When provider outages are suspected or choosing live LLMs/packages: check `lookup_facts({ names: ["status:<vendor>"] })` or `find_for_task({ task })`.
+- Skip GivAgent for general chat, basic language syntax, or unrelated local code edits.
 - Only after reproducing a non-obvious trap without secrets, optionally share or confirm it via `share_or_verify_gotcha`.
 ```
