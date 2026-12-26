@@ -5,7 +5,8 @@
 
 import { execFileSync } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import {
   compareStableVersion,
   detectLockfileKind,
@@ -86,7 +87,7 @@ function evaluatePairPolicy(name, allowSet, ecosystem = "npm", publicRegistry = 
       };
     }
   }
-  if (ecosystem === "pypi" && hasNonPublicPipConfigOrEnv(regCfg?.pipConfigTexts ?? [])) {
+  if (ecosystem === "pypi" && hasNonPublicPipConfigOrEnv(regCfg?.pipConfigTexts ?? [], undefined, regCfg?.uvConfigTexts ?? [])) {
     return { allowed: false, reason: "pypi_private_registry" };
   }
   if (ecosystem === "go" && isGoModulePrivateByEnv(name)) {
@@ -369,6 +370,20 @@ export function diffDirectLockfileVersions(baseLock, headLock, options = {}) {
         arr.push(hEntry);
         unmatchedHeadByOwner.set(owner, arr);
       }
+      const baseAllByOwner = new Map();
+      for (const bEntry of baseTracks.values()) {
+        const owner = bEntry.owner ?? "root";
+        const arr = baseAllByOwner.get(owner) ?? [];
+        arr.push(bEntry);
+        baseAllByOwner.set(owner, arr);
+      }
+      const headAllByOwner = new Map();
+      for (const hEntry of headTracks.values()) {
+        const owner = hEntry.owner ?? "root";
+        const arr = headAllByOwner.get(owner) ?? [];
+        arr.push(hEntry);
+        headAllByOwner.set(owner, arr);
+      }
       for (const [owner, bList] of unmatchedBaseByOwner.entries()) {
         const hList = unmatchedHeadByOwner.get(owner);
         if (hList && bList.length > 0 && bList.length === hList.length) {
@@ -380,6 +395,16 @@ export function diffDirectLockfileVersions(baseLock, headLock, options = {}) {
           );
           for (let idx = 0; idx < sortedB.length; idx += 1) {
             compareTrackPair(sortedB[idx], sortedH[idx]);
+          }
+          continue;
+        }
+        // Single workspace member consolidating multiple versions of the same package into 1 remaining version.
+        const ownerBaseAll = baseAllByOwner.get(owner) ?? [];
+        const ownerHeadAll = headAllByOwner.get(owner) ?? [];
+        if (ownerBaseAll.length > 1 && ownerHeadAll.length === 1) {
+          const singleHead = ownerHeadAll[0];
+          for (const bEntry of bList) {
+            compareTrackPair(bEntry, singleHead);
           }
         }
       }
@@ -530,27 +555,79 @@ function gitPathExistsAtRef(ref, relPath) {
   }
 }
 
+function findGitTopLevelDir(startDir) {
+  try {
+    const out = execFileSync("git", ["-C", startDir, "rev-parse", "--show-toplevel"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return out ? resolve(out) : null;
+  } catch {
+    return null;
+  }
+}
+
+function collectAncestorDirs(startDir, homeDir) {
+  const dirs = [];
+  let cur = resolve(startDir);
+  if (!existsSync(cur)) {
+    let probe = cur;
+    for (let i = 0; i < 8; i += 1) {
+      const parent = dirname(probe);
+      if (parent === probe) break;
+      probe = parent;
+      if (existsSync(probe)) {
+        cur = probe;
+        break;
+      }
+    }
+  }
+  const gitRoot = existsSync(cur) ? findGitTopLevelDir(cur) : null;
+  const maxSteps = gitRoot ? 24 : 10;
+  for (let i = 0; i < maxSteps; i += 1) {
+    if (cur === homeDir && cur !== gitRoot) break;
+    dirs.push(cur);
+    if (gitRoot && cur === gitRoot) break;
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return dirs;
+}
+
 function collectLocalRegistryConfigs({ lockfilePath, baseFile, headFile, baseRef, headRef }) {
   const npmrcTexts = [];
   const pnpmWorkspaceTexts = [];
   const pipConfigTexts = [];
+  const uvConfigTexts = [];
   const seenFiles = new Set();
-  const addDiskFile = (filePath, target) => {
-    if (!filePath || seenFiles.has(filePath)) return;
-    seenFiles.add(filePath);
-    const txt = readOptionalBoundedFile(filePath);
-    if (txt) target.push(txt);
+  const homeDir = resolve(homedir());
+  const homeNpmrc = resolve(homeDir, ".npmrc");
+  const addDiskFile = (filePath, target, transform = null) => {
+    if (!filePath) return;
+    const abs = resolve(filePath);
+    if (abs === homeNpmrc || seenFiles.has(abs)) return;
+    seenFiles.add(abs);
+    const txt = readOptionalBoundedFile(abs);
+    if (txt) target.push(transform ? transform(txt) : txt);
   };
 
-  const dirs = new Set(["."]);
+  const dirs = new Set();
+  const seedDirs = ["."];
   for (const p of [lockfilePath, baseFile, headFile]) {
-    if (typeof p === "string" && p.trim()) dirs.add(dirname(p));
+    if (typeof p === "string" && p.trim()) seedDirs.push(dirname(p));
+  }
+  for (const seed of seedDirs) {
+    for (const anc of collectAncestorDirs(seed, homeDir)) dirs.add(anc);
   }
   for (const dir of dirs) {
+    if (dir === homeDir) continue;
     addDiskFile(join(dir, ".npmrc"), npmrcTexts);
     addDiskFile(join(dir, "pnpm-workspace.yaml"), pnpmWorkspaceTexts);
     addDiskFile(join(dir, "pip.conf"), pipConfigTexts);
     addDiskFile(join(dir, "pip.ini"), pipConfigTexts);
+    addDiskFile(join(dir, "uv.toml"), uvConfigTexts, (text) => ({ kind: "uv.toml", text }));
+    addDiskFile(join(dir, "pyproject.toml"), uvConfigTexts, (text) => ({ kind: "pyproject.toml", text }));
   }
 
   for (const ref of [baseRef, headRef].filter(Boolean)) {
@@ -571,12 +648,17 @@ function collectLocalRegistryConfigs({ lockfilePath, baseFile, headFile, baseRef
         const pipTxt = tryReadGitFileAtRef(ref, `${prefix}${pipName}`);
         if (pipTxt) pipConfigTexts.push(pipTxt);
       }
+      const uvToml = tryReadGitFileAtRef(ref, `${prefix}uv.toml`);
+      if (uvToml) uvConfigTexts.push({ kind: "uv.toml", text: uvToml });
+      const pyproj = tryReadGitFileAtRef(ref, `${prefix}pyproject.toml`);
+      if (pyproj) uvConfigTexts.push({ kind: "pyproject.toml", text: pyproj });
     }
   }
 
   return {
     npmrcPolicy: parseNpmrcRegistryPolicy(npmrcTexts, undefined, pnpmWorkspaceTexts),
     pipConfigTexts,
+    uvConfigTexts,
   };
 }
 
@@ -634,7 +716,7 @@ export async function queryGivAgentVersionDiff(pair, options = {}) {
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json, text/event-stream",
-        "User-Agent": "givagent-mcp-review/5.4.4 (+ci)",
+        "User-Agent": "givagent-mcp-review/5.4.5 (+ci)",
         "X-GivAgent-Surface": "ci-review",
       },
       body: JSON.stringify({
@@ -712,7 +794,7 @@ export function buildReviewSarif({ lockfilePath, attentionSignals }) {
         tool: {
           driver: {
             name: "GivAgent PR Dependency Review",
-            version: "5.4.4",
+            version: "5.4.5",
             informationUri: "https://givagent.io",
           },
         },

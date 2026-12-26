@@ -4,7 +4,7 @@
 // filtering so private/workspace/path/git packages never leave the local machine.
 
 import { homedir } from "node:os";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { isVerifiedPublicNpmScope } from "./public-scopes.mjs";
 
 export const MAX_LOCKFILE_BYTES = 2 * 1024 * 1024;
@@ -193,6 +193,28 @@ function isDefaultHomeNpmrcPath(rawPath, env) {
     : expanded === defaultHomeNpmrc;
 }
 
+function isDefaultNpmGlobalConfigPath(rawPath, env) {
+  const trimmed = String(rawPath ?? "").trim();
+  if (!trimmed) return false;
+  const candidate = resolve(trimmed);
+  const defaults = new Set(["/etc/npmrc", "/usr/local/etc/npmrc", "/opt/homebrew/etc/npmrc"]);
+  for (const prefixKey of ["npm_config_global_prefix", "npm_config_prefix"]) {
+    const p = env && typeof env[prefixKey] === "string" ? env[prefixKey].trim() : "";
+    if (p) defaults.add(resolve(p, "etc", "npmrc"));
+  }
+  if (typeof process !== "undefined" && typeof process.execPath === "string" && process.execPath) {
+    defaults.add(resolve(dirname(process.execPath), "..", "etc", "npmrc"));
+  }
+  if (process.platform === "win32") {
+    const lower = candidate.toLowerCase();
+    for (const d of defaults) {
+      if (d.toLowerCase() === lower) return true;
+    }
+    return false;
+  }
+  return defaults.has(candidate);
+}
+
 export function parseNpmrcRegistryPolicy(
   npmrcTexts = [],
   env = typeof process !== "undefined" ? process.env : {},
@@ -242,6 +264,12 @@ export function parseNpmrcRegistryPolicy(
         // npm always injects npm_config_userconfig=<HOME>/.npmrc under npx/npm run; treat default home
         // path as neutral without reading it, and fail closed on any custom external userconfig path.
         if (!isDefaultHomeNpmrcPath(rawVal, env)) {
+          state.defaultRegistryPrivate = true;
+          state.customUserconfigBlocked = true;
+        }
+      } else if (lowerKey === "npm_config_globalconfig" || lowerKey === "pnpm_config_globalconfig") {
+        // npm injects npm_config_globalconfig=<global_prefix>/etc/npmrc under npx; fail closed on custom paths.
+        if (!isDefaultNpmGlobalConfigPath(rawVal, env)) {
           state.defaultRegistryPrivate = true;
           state.customUserconfigBlocked = true;
         }
@@ -958,7 +986,157 @@ const SAFE_PIP_REQUIREMENT_FLAGS_WITH_ARG = new Set([
   "--no-binary",
 ]);
 
-export function hasNonPublicPipConfigOrEnv(pipConfigTexts = [], env = typeof process !== "undefined" ? process.env : {}) {
+function stripTomlLineComment(rawLine) {
+  let quote = null;
+  let escaped = false;
+  for (let i = 0; i < rawLine.length; i += 1) {
+    const ch = rawLine[i];
+    if (quote) {
+      if (escaped) escaped = false;
+      else if (ch === "\\" && quote === '"') escaped = true;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "#") return rawLine.slice(0, i);
+  }
+  return rawLine;
+}
+
+function extractTomlQuotedStrings(rawVal) {
+  const out = [];
+  let quote = null;
+  let escaped = false;
+  let cur = "";
+  for (let i = 0; i < rawVal.length; i += 1) {
+    const ch = rawVal[i];
+    if (quote) {
+      if (escaped) {
+        cur += ch;
+        escaped = false;
+      } else if (ch === "\\" && quote === '"') {
+        escaped = true;
+      } else if (ch === quote) {
+        out.push(cur);
+        cur = "";
+        quote = null;
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      cur = "";
+    }
+  }
+  return out;
+}
+
+function countTomlBracketDelta(rawLine) {
+  let delta = 0;
+  let quote = null;
+  let escaped = false;
+  for (let i = 0; i < rawLine.length; i += 1) {
+    const ch = rawLine[i];
+    if (quote) {
+      if (escaped) escaped = false;
+      else if (ch === "\\" && quote === '"') escaped = true;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "[") delta += 1;
+    else if (ch === "]") delta -= 1;
+  }
+  return delta;
+}
+
+function hasNonPublicUvConfigTexts(uvConfigTexts = []) {
+  for (const item of Array.isArray(uvConfigTexts) ? uvConfigTexts : []) {
+    const isPyproject = typeof item === "object" && item !== null && item.kind === "pyproject.toml";
+    const text = typeof item === "string" ? item : typeof item?.text === "string" ? item.text : "";
+    if (!text) continue;
+
+    let section = "";
+    let pendingKey = null;
+    let pendingVal = "";
+    let bracketDepth = 0;
+
+    const inspectUvKeyVal = (rawKey, rawVal, curSection) => {
+      const key = rawKey.trim().toLowerCase().replace(/_/g, "-");
+      const val = rawVal.trim();
+      const inUvSection = isPyproject
+        ? curSection === "tool.uv" || curSection === "tool.uv.pip" || curSection === "tool.uv.index"
+        : curSection === "" || curSection === "pip" || curSection === "index" || curSection === "uv";
+      const isDottedUvKey = isPyproject && (key.startsWith("tool.uv.") || key.startsWith("tool.uv.pip."));
+      if (!inUvSection && !isDottedUvKey) return false;
+
+      const leafKey = isDottedUvKey ? key.slice(key.lastIndexOf(".") + 1) : key;
+      const isIndexSection = isPyproject ? curSection === "tool.uv.index" : curSection === "index";
+
+      if (leafKey === "no-index" && val.toLowerCase() === "true") return true;
+      if (leafKey === "find-links" && extractTomlQuotedStrings(val).length > 0) return true;
+      if (
+        leafKey === "index-url" ||
+        leafKey === "default-index" ||
+        leafKey === "extra-index-url" ||
+        (isIndexSection && leafKey === "url")
+      ) {
+        const urls = extractTomlQuotedStrings(val);
+        if (urls.some((u) => !isStrictPublicPypiSimpleUrl(u))) return true;
+      }
+      return false;
+    };
+
+    for (const rawLine of text.replace(/\r\n/g, "\n").split("\n")) {
+      const code = stripTomlLineComment(rawLine).trim();
+      if (!code) continue;
+
+      if (pendingKey !== null) {
+        pendingVal += ` ${code}`;
+        bracketDepth += countTomlBracketDelta(code);
+        if (bracketDepth <= 0) {
+          if (inspectUvKeyVal(pendingKey, pendingVal, section)) return true;
+          pendingKey = null;
+          pendingVal = "";
+          bracketDepth = 0;
+        }
+        continue;
+      }
+
+      if (code.startsWith("[[") && code.endsWith("]]")) {
+        section = code.slice(2, -2).trim().toLowerCase().replace(/["'\s]/g, "");
+        continue;
+      }
+      if (code.startsWith("[") && code.endsWith("]")) {
+        section = code.slice(1, -1).trim().toLowerCase().replace(/["'\s]/g, "");
+        continue;
+      }
+
+      const eqIdx = code.indexOf("=");
+      if (eqIdx <= 0) continue;
+      const k = code.slice(0, eqIdx).trim();
+      const v = code.slice(eqIdx + 1).trim();
+      const delta = countTomlBracketDelta(v);
+      if (delta > 0) {
+        pendingKey = k;
+        pendingVal = v;
+        bracketDepth = delta;
+      } else if (inspectUvKeyVal(k, v, section)) {
+        return true;
+      }
+    }
+    if (pendingKey !== null && inspectUvKeyVal(pendingKey, pendingVal, section)) return true;
+  }
+  return false;
+}
+
+export function hasNonPublicPipConfigOrEnv(
+  pipConfigTexts = [],
+  env = typeof process !== "undefined" ? process.env : {},
+  uvConfigTexts = [],
+) {
   if (env && typeof env === "object") {
     for (const noIdxKey of ["PIP_NO_INDEX", "UV_NO_INDEX"]) {
       const noIdx = String(env[noIdxKey] ?? "").trim().toLowerCase();
@@ -967,8 +1145,9 @@ export function hasNonPublicPipConfigOrEnv(pipConfigTexts = [], env = typeof pro
     if (String(env.PIP_FIND_LINKS ?? "").trim()) return true;
     if (String(env.UV_FIND_LINKS ?? "").trim()) return true;
     if (String(env.PIP_TRUSTED_HOST ?? "").trim()) return true;
-    // Fail closed on custom external pip config path without opening potentially secret-bearing files.
+    // Fail closed on custom external pip/uv config path without opening potentially secret-bearing files.
     if (String(env.PIP_CONFIG_FILE ?? "").trim()) return true;
+    if (String(env.UV_CONFIG_FILE ?? "").trim()) return true;
     for (const key of [
       "PIP_INDEX_URL",
       "PIP_EXTRA_INDEX_URL",
@@ -992,22 +1171,48 @@ export function hasNonPublicPipConfigOrEnv(pipConfigTexts = [], env = typeof pro
   }
   for (const text of Array.isArray(pipConfigTexts) ? pipConfigTexts : []) {
     if (typeof text !== "string") continue;
-    for (const rawLine of text.replace(/\r\n/g, "\n").split("\n")) {
-      const line = rawLine.split(/[;#]/)[0]?.trim() ?? "";
-      if (!line || line.startsWith("[")) continue;
-      // Python configparser supports both '=' and ':' delimiters as well as '_' and '-' option names.
-      const sepIdx = line.search(/[=:]/);
-      if (sepIdx <= 0) continue;
-      const k = line.slice(0, sepIdx).trim().toLowerCase().replace(/_/g, "-");
-      const v = line.slice(sepIdx + 1).trim();
+    let curKey = null;
+    let curValParts = [];
+
+    const flushPipOption = () => {
+      if (!curKey) return false;
+      const k = curKey;
+      const v = curValParts.join(" ").trim();
+      curKey = null;
+      curValParts = [];
       if (k === "no-index" && v && v.toLowerCase() !== "false" && v !== "0") return true;
       if (k === "find-links" || k === "trusted-host") return true;
       if (k === "index-url" || k === "extra-index-url" || k === "pypi-url") {
         const urls = v.split(/\s+/).filter(Boolean);
         if (urls.length === 0 || urls.some((u) => !isStrictPublicPypiSimpleUrl(u))) return true;
       }
+      return false;
+    };
+
+    for (const rawLine of text.replace(/\r\n/g, "\n").split("\n")) {
+      const withoutComment = rawLine.split(/[;#]/)[0] ?? "";
+      const trimmed = withoutComment.trim();
+      if (!trimmed) continue;
+      if (trimmed.startsWith("[")) {
+        if (flushPipOption()) return true;
+        continue;
+      }
+      // Python configparser multiline continuation: indented lines append to the previous option's value.
+      if ((rawLine.startsWith(" ") || rawLine.startsWith("\t")) && curKey) {
+        curValParts.push(trimmed);
+        continue;
+      }
+      if (flushPipOption()) return true;
+      // Python configparser supports both '=' and ':' delimiters as well as '_' and '-' option names.
+      const sepIdx = trimmed.search(/[=:]/);
+      if (sepIdx <= 0) continue;
+      curKey = trimmed.slice(0, sepIdx).trim().toLowerCase().replace(/_/g, "-");
+      const firstVal = trimmed.slice(sepIdx + 1).trim();
+      curValParts = firstVal ? [firstVal] : [];
     }
+    if (flushPipOption()) return true;
   }
+  if (hasNonPublicUvConfigTexts(uvConfigTexts)) return true;
   return false;
 }
 
@@ -1059,7 +1264,7 @@ export function parseRequirementsTxt(rawText, options = {}) {
   const lines = joined.split("\n");
   const hasCustomIndex =
     hasNonPublicPipIndexOptions(lines) ||
-    hasNonPublicPipConfigOrEnv(options.pipConfigTexts ?? [], options.env);
+    hasNonPublicPipConfigOrEnv(options.pipConfigTexts ?? [], options.env, options.uvConfigTexts ?? []);
 
   const directDeclared = new Map();
   const directInstalled = new Map();
