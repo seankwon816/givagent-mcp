@@ -9,6 +9,7 @@ import { dirname, join } from "node:path";
 import {
   compareStableVersion,
   detectLockfileKind,
+  isGoModulePrivateByEnv,
   MAX_LOCKFILE_BYTES,
   parseCargoLockfile,
   parseGoModFile,
@@ -19,7 +20,7 @@ import {
   parseUvLockfile,
   SUPPORTED_LOCKFILE_FILES,
 } from "./parsers/multi-lockfile-parsers.mjs";
-import { isVerifiedPublicGoModule, isVerifiedPublicNpmScope } from "./parsers/public-scopes.mjs";
+import { isVerifiedPublicNpmScope } from "./parsers/public-scopes.mjs";
 
 export { detectLockfileKind, MAX_LOCKFILE_BYTES, SUPPORTED_LOCKFILE_FILES };
 
@@ -72,24 +73,20 @@ function normalizeAllowSet(allowPackages) {
     : null;
 }
 
-function evaluateAllowlistPolicy(name, allowSet, ecosystem = "npm") {
+function evaluatePairPolicy(name, allowSet, ecosystem = "npm", publicRegistry = false) {
   const lower = name.toLowerCase();
-  if (ecosystem === "npm" && isScopedNpmName(name)) {
-    const allowedByVerifiedOss = isVerifiedPublicNpmScope(name) && !allowSet;
-    const allowedByExplicit = Boolean(allowSet && allowSet.has(lower));
-    if (!allowedByVerifiedOss && !allowedByExplicit) {
-      return { allowed: false, reason: "scoped_requires_allowlist" };
-    }
+  if (ecosystem === "go" && isGoModulePrivateByEnv(name)) {
+    return { allowed: false, reason: "go_private_env" };
   }
-  if (ecosystem === "go") {
-    const allowedByVerifiedOss = isVerifiedPublicGoModule(name) && !allowSet;
-    const allowedByExplicit = Boolean(allowSet && allowSet.has(lower));
-    if (!allowedByVerifiedOss && !allowedByExplicit) {
-      return { allowed: false, reason: "go_module_requires_allowlist" };
-    }
+  if (allowSet) {
+    if (!allowSet.has(lower)) return { allowed: false, reason: "not_in_allowlist" };
+    return { allowed: true, reason: null };
   }
-  if (allowSet && !allowSet.has(lower)) {
-    return { allowed: false, reason: "not_in_allowlist" };
+  if (ecosystem === "npm" && isScopedNpmName(name) && !isVerifiedPublicNpmScope(name)) {
+    return { allowed: false, reason: "scoped_requires_allowlist" };
+  }
+  if (ecosystem === "go" && !publicRegistry) {
+    return { allowed: false, reason: "go_module_requires_allowlist" };
   }
   return { allowed: true, reason: null };
 }
@@ -179,6 +176,8 @@ export function parseNpmLockfileV3(rawText, options = {}) {
         version: typeof meta.version === "string" ? meta.version.trim() : null,
         stableSemver: sem,
         isScoped,
+        isPrivateConfirmed: !isPublicRegistry,
+        isProvenPublic: isPublicRegistry,
         isPublicRegistry,
         isPublic: isPublicRegistry && scopeDefaultOk,
         excludedReason: isLink
@@ -235,6 +234,7 @@ export function parseAnyLockfile(rawText, kind, options = {}) {
 
 export function diffDirectLockfileVersions(baseLock, headLock, options = {}) {
   const allowSet = normalizeAllowSet(options.allowPackages);
+  const publicRegistry = Boolean(options.publicRegistry);
   const ecosystem = headLock.ecosystem ?? baseLock.ecosystem ?? "npm";
   const lockfileKind = headLock.lockfileKind ?? baseLock.lockfileKind ?? "package-lock.json";
 
@@ -251,9 +251,26 @@ export function diffDirectLockfileVersions(baseLock, headLock, options = {}) {
 
   const evaluateExportEligibility = (name, inst) => {
     if (!inst) return { allowed: false, reason: "missing_lockfile_entry" };
-    if (!inst.isPublicRegistry) return { allowed: false, reason: inst.excludedReason ?? "non_public_registry" };
-    const policy = evaluateAllowlistPolicy(name, allowSet, ecosystem);
-    if (!policy.allowed) return policy;
+    const isPrivateConfirmed =
+      typeof inst.isPrivateConfirmed === "boolean" ? inst.isPrivateConfirmed : !inst.isPublicRegistry;
+    // Confirmed private signals ALWAYS win over --allow and --public-registry.
+    if (isPrivateConfirmed) {
+      return { allowed: false, reason: inst.excludedReason ?? "non_public_registry" };
+    }
+    const lower = name.toLowerCase();
+    if (allowSet) {
+      if (!allowSet.has(lower)) return { allowed: false, reason: "not_in_allowlist" };
+      if (!inst.stableSemver) return { allowed: false, reason: "prerelease_or_non_semver" };
+      return { allowed: true, reason: null };
+    }
+    if (ecosystem === "npm" && isScopedNpmName(name) && !isVerifiedPublicNpmScope(name)) {
+      return { allowed: false, reason: "scoped_requires_allowlist" };
+    }
+    const isProvenPublic =
+      typeof inst.isProvenPublic === "boolean" ? inst.isProvenPublic : Boolean(inst.isPublicRegistry);
+    if (!isProvenPublic && !publicRegistry) {
+      return { allowed: false, reason: "unproven_public_registry" };
+    }
     if (!inst.stableSemver) return { allowed: false, reason: "prerelease_or_non_semver" };
     return { allowed: true, reason: null };
   };
@@ -280,32 +297,67 @@ export function diffDirectLockfileVersions(baseLock, headLock, options = {}) {
     const baseTracks = baseLock.directVersions?.get(name);
     const headTracks = headLock.directVersions?.get(name);
     if (baseTracks && headTracks && (baseTracks.size > 1 || headTracks.size > 1)) {
-      const anyNonPublic =
-        [...baseTracks.values()].some((e) => !e.isPublicRegistry) ||
-        [...headTracks.values()].some((e) => !e.isPublicRegistry);
-      if (anyNonPublic) {
+      const anyPrivate =
+        [...baseTracks.values()].some((e) => (typeof e.isPrivateConfirmed === "boolean" ? e.isPrivateConfirmed : !e.isPublicRegistry)) ||
+        [...headTracks.values()].some((e) => (typeof e.isPrivateConfirmed === "boolean" ? e.isPrivateConfirmed : !e.isPublicRegistry));
+      if (anyPrivate) {
         excluded.push({ reason: "non_public_registry" });
         continue;
       }
-      let comparedAnyTrack = false;
-      for (const [tKey, bEntry] of baseTracks.entries()) {
-        const hEntry = headTracks.get(tKey);
-        if (!hEntry || bEntry.version === hEntry.version) continue;
-        comparedAnyTrack = true;
+      const seenDiffKeys = new Set();
+      const matchedBaseKeys = new Set();
+      const matchedHeadKeys = new Set();
+      const compareTrackPair = (bEntry, hEntry) => {
+        if (!bEntry || !hEntry || bEntry.version === hEntry.version) return;
         const bCheck = evaluateExportEligibility(name, bEntry);
         const hCheck = evaluateExportEligibility(name, hEntry);
         if (!bCheck.allowed || !hCheck.allowed) {
           excluded.push({ reason: !hCheck.allowed ? hCheck.reason : bCheck.reason });
-          continue;
+          return;
         }
+        const diffKey = `${bEntry.stableSemver.raw}->${hEntry.stableSemver.raw}`;
+        if (seenDiffKeys.has(diffKey)) return;
+        seenDiffKeys.add(diffKey);
         const cmp = compareStableVersion(bEntry.stableSemver, hEntry.stableSemver);
         if (cmp < 0) {
           upgraded.push({ ecosystem, name, fromVersion: bEntry.stableSemver.raw, toVersion: hEntry.stableSemver.raw });
         } else if (cmp > 0) {
           downgraded.push({ ecosystem, name, fromVersion: bEntry.stableSemver.raw, toVersion: hEntry.stableSemver.raw });
         }
+      };
+
+      for (const [tKey, bEntry] of baseTracks.entries()) {
+        const hEntry = headTracks.get(tKey);
+        if (!hEntry) continue;
+        matchedBaseKeys.add(tKey);
+        matchedHeadKeys.add(tKey);
+        compareTrackPair(bEntry, hEntry);
       }
-      if (comparedAnyTrack) continue;
+
+      // Cross-major/cross-track upgrade within the same workspace importer or Cargo workspace member.
+      const unmatchedBaseByOwner = new Map();
+      for (const [tKey, bEntry] of baseTracks.entries()) {
+        if (matchedBaseKeys.has(tKey)) continue;
+        const owner = bEntry.owner ?? "root";
+        const arr = unmatchedBaseByOwner.get(owner) ?? [];
+        arr.push(bEntry);
+        unmatchedBaseByOwner.set(owner, arr);
+      }
+      const unmatchedHeadByOwner = new Map();
+      for (const [tKey, hEntry] of headTracks.entries()) {
+        if (matchedHeadKeys.has(tKey)) continue;
+        const owner = hEntry.owner ?? "root";
+        const arr = unmatchedHeadByOwner.get(owner) ?? [];
+        arr.push(hEntry);
+        unmatchedHeadByOwner.set(owner, arr);
+      }
+      for (const [owner, bList] of unmatchedBaseByOwner.entries()) {
+        const hList = unmatchedHeadByOwner.get(owner);
+        if (bList.length === 1 && hList && hList.length === 1) {
+          compareTrackPair(bList[0], hList[0]);
+        }
+      }
+      continue;
     }
 
     const baseVer = baseInst?.version ?? null;
@@ -454,6 +506,7 @@ function gitPathExistsAtRef(ref, relPath) {
 
 function collectLocalRegistryConfigs({ lockfilePath, baseFile, headFile, baseRef, headRef }) {
   const npmrcTexts = [];
+  const pnpmWorkspaceTexts = [];
   const pipConfigTexts = [];
   const seenFiles = new Set();
   const addDiskFile = (filePath, target) => {
@@ -469,26 +522,34 @@ function collectLocalRegistryConfigs({ lockfilePath, baseFile, headFile, baseRef
   }
   for (const dir of dirs) {
     addDiskFile(join(dir, ".npmrc"), npmrcTexts);
+    addDiskFile(join(dir, "pnpm-workspace.yaml"), pnpmWorkspaceTexts);
     addDiskFile(join(dir, "pip.conf"), pipConfigTexts);
     addDiskFile(join(dir, "pip.ini"), pipConfigTexts);
   }
 
   for (const ref of [baseRef, headRef].filter(Boolean)) {
-    const relPaths = [".npmrc"];
-    const lockDir = lockfilePath && lockfilePath.includes("/") ? lockfilePath.slice(0, lockfilePath.lastIndexOf("/")) : "";
-    if (lockDir) relPaths.push(`${lockDir}/.npmrc`);
-    for (const rel of relPaths) {
-      const txt = tryReadGitFileAtRef(ref, rel);
-      if (txt) npmrcTexts.push(txt);
+    const relDirs = [""];
+    if (lockfilePath && lockfilePath.includes("/")) {
+      const parts = lockfilePath.split("/").slice(0, -1);
+      for (let i = 1; i <= parts.length; i += 1) {
+        relDirs.push(parts.slice(0, i).join("/"));
+      }
     }
-    for (const rel of ["pip.conf", "pip.ini", ...(lockDir ? [`${lockDir}/pip.conf`, `${lockDir}/pip.ini`] : [])]) {
-      const txt = tryReadGitFileAtRef(ref, rel);
-      if (txt) pipConfigTexts.push(txt);
+    for (const d of relDirs) {
+      const prefix = d ? `${d}/` : "";
+      const npmrc = tryReadGitFileAtRef(ref, `${prefix}.npmrc`);
+      if (npmrc) npmrcTexts.push(npmrc);
+      const wsYaml = tryReadGitFileAtRef(ref, `${prefix}pnpm-workspace.yaml`);
+      if (wsYaml) pnpmWorkspaceTexts.push(wsYaml);
+      for (const pipName of ["pip.conf", "pip.ini"]) {
+        const pipTxt = tryReadGitFileAtRef(ref, `${prefix}${pipName}`);
+        if (pipTxt) pipConfigTexts.push(pipTxt);
+      }
     }
   }
 
   return {
-    npmrcPolicy: parseNpmrcRegistryPolicy(npmrcTexts),
+    npmrcPolicy: parseNpmrcRegistryPolicy(npmrcTexts, undefined, pnpmWorkspaceTexts),
     pipConfigTexts,
   };
 }
@@ -524,7 +585,7 @@ function formatRerunCommand(pair) {
   const eco = pair.ecosystem ?? "npm";
   const needsAllow =
     (eco === "npm" && isScopedNpmName(pair.name) && !isVerifiedPublicNpmScope(pair.name)) ||
-    (eco === "go" && !isVerifiedPublicGoModule(pair.name));
+    eco === "go";
   const allowPart = needsAllow ? ` --allow ${pair.name}` : "";
   return `npx givagent-mcp review --pair ${eco}:${pair.name}@${pair.fromVersion},${eco}:${pair.name}@${pair.toVersion}${allowPart} --send`;
 }
@@ -540,7 +601,7 @@ export async function queryGivAgentVersionDiff(pair, options = {}) {
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json, text/event-stream",
-        "User-Agent": "givagent-mcp-review/5.4.2 (+ci)",
+        "User-Agent": "givagent-mcp-review/5.4.3 (+ci)",
         "X-GivAgent-Surface": "ci-review",
       },
       body: JSON.stringify({
@@ -618,7 +679,7 @@ export function buildReviewSarif({ lockfilePath, attentionSignals }) {
         tool: {
           driver: {
             name: "GivAgent PR Dependency Review",
-            version: "5.4.2",
+            version: "5.4.3",
             informationUri: "https://givagent.io",
           },
         },
@@ -644,6 +705,12 @@ export function renderReviewMarkdown({ diffSummary, selectedPairs, remoteResults
     lines.push(
       `Scope: ${diffSummary.baseDirectCount} -> ${diffSummary.headDirectCount} direct deps (${diffSummary.baseEntryCount} -> ${diffSummary.headEntryCount} entries) | ${diffSummary.upgraded.length} public upgrade(s) | ${diffSummary.excludedCount} non-public/excluded locally (never sent).`,
     );
+    const unprovenCount = diffSummary.excludedReasons?.unproven_public_registry ?? 0;
+    if (unprovenCount > 0) {
+      lines.push(
+        `Skipped ${unprovenCount} package change(s) because ${lockKind} does not record per-package public registry URLs. If this repo uses only public registries, pass \`--public-registry\` (CLI) or set \`public_registry: true\` (GitHub Action), or opt in per package with \`--allow <pkg>\` / \`allow_packages\`. Private config, env vars, and local/VCS entries always override these options.`,
+      );
+    }
     if (diffSummary.multiMajorCoexistence.length > 0) {
       const mm = diffSummary.multiMajorCoexistence
         .slice(0, 4)
@@ -655,9 +722,11 @@ export function renderReviewMarkdown({ diffSummary, selectedPairs, remoteResults
 
   if (selectedPairs.length === 0) {
     lines.push(
-      diffSummary?.newlyAddedLockfile
-        ? "Lockfile newly added in this PR (no base lockfile to diff for upgrades). 0 network calls made."
-        : "No public direct dependency upgrades detected. 0 network calls made.",
+      diffSummary?.deletedLockfile
+        ? "Lockfile removed in this PR (no head lockfile to diff for upgrades). 0 network calls made."
+        : diffSummary?.newlyAddedLockfile
+          ? "Lockfile newly added in this PR (no base lockfile to diff for upgrades). 0 network calls made."
+          : "No public direct dependency upgrades detected. 0 network calls made.",
     );
     return lines.join("\n");
   }
@@ -752,20 +821,23 @@ export function renderReviewMarkdown({ diffSummary, selectedPairs, remoteResults
 export async function executeReviewWorkflow(config, deps = {}) {
   const maxPairs = Math.min(MAX_REMOTE_PAIRS, Math.max(1, Number(config.maxPairs) || MAX_REMOTE_PAIRS));
   const allowSet = normalizeAllowSet(config.allowPackages);
+  const publicRegistry = Boolean(config.publicRegistry);
   let diffSummary = null;
   let candidatePairs = [];
   let lockfilePath = config.lockfilePath ?? null;
 
   if (config.pairArg) {
     const parsedPair = parsePairSpec(config.pairArg);
-    const policy = evaluateAllowlistPolicy(parsedPair.name, allowSet, parsedPair.ecosystem);
+    const policy = evaluatePairPolicy(parsedPair.name, allowSet, parsedPair.ecosystem, publicRegistry);
     if (!policy.allowed) {
       throw new Error(
-        policy.reason === "scoped_requires_allowlist"
-          ? "Scoped package in --pair requires explicit consent via --allow <@scope/pkg>."
-          : policy.reason === "go_module_requires_allowlist"
-            ? "Go module in --pair is not in the default public allowlist; pass --allow <module> to opt in."
-            : "Package in --pair is excluded by --allow.",
+        policy.reason === "go_private_env"
+          ? "Go module in --pair matches GOPRIVATE/GONOPROXY/GONOSUMDB and cannot be transmitted."
+          : policy.reason === "scoped_requires_allowlist"
+            ? "Scoped package in --pair requires explicit consent via --allow <@scope/pkg>."
+            : policy.reason === "go_module_requires_allowlist"
+              ? "Go module in --pair requires explicit consent via --allow <module> or --public-registry."
+              : "Package in --pair is excluded by --allow.",
       );
     }
     candidatePairs = [parsedPair];
@@ -774,25 +846,41 @@ export async function executeReviewWorkflow(config, deps = {}) {
     const regCfg = collectLocalRegistryConfigs({ lockfilePath, baseFile: config.baseFile, headFile: config.headFile });
     const baseLock = parseAnyLockfile(readBoundedLockfileFromDisk(config.baseFile), kind, regCfg);
     const headLock = parseAnyLockfile(readBoundedLockfileFromDisk(config.headFile), kind, regCfg);
-    diffSummary = diffDirectLockfileVersions(baseLock, headLock, { allowPackages: config.allowPackages });
+    diffSummary = diffDirectLockfileVersions(baseLock, headLock, {
+      allowPackages: config.allowPackages,
+      publicRegistry,
+    });
     candidatePairs = diffSummary.upgraded;
   } else if (config.baseRef && config.headRef) {
     lockfilePath = lockfilePath || "package-lock.json";
     const kind = detectLockfileKind(lockfilePath);
     if (!kind) throw new Error(`Unsupported lockfile "${lockfilePath}". Supported: ${SUPPORTED_LOCKFILE_FILES.join(", ")}.`);
     const regCfg = collectLocalRegistryConfigs({ lockfilePath, baseRef: config.baseRef, headRef: config.headRef });
-    const headLock = parseAnyLockfile(readGitFileAtRef(config.headRef, lockfilePath), kind, regCfg);
+    const headExists = gitPathExistsAtRef(config.headRef, lockfilePath);
+    const baseExists = gitPathExistsAtRef(config.baseRef, lockfilePath);
     let baseLock;
+    let headLock;
     let newlyAddedLockfile = false;
-    if (!gitPathExistsAtRef(config.baseRef, lockfilePath) && gitCommitExists(config.baseRef)) {
+    let deletedLockfile = false;
+    if (!headExists && gitCommitExists(config.headRef) && baseExists) {
+      baseLock = parseAnyLockfile(readGitFileAtRef(config.baseRef, lockfilePath), kind, regCfg);
+      headLock = makeEmptyLockfile(kind, baseLock.ecosystem);
+      deletedLockfile = true;
+    } else if (!baseExists && gitCommitExists(config.baseRef) && headExists) {
+      headLock = parseAnyLockfile(readGitFileAtRef(config.headRef, lockfilePath), kind, regCfg);
       baseLock = makeEmptyLockfile(kind, headLock.ecosystem);
       newlyAddedLockfile = true;
     } else {
+      headLock = parseAnyLockfile(readGitFileAtRef(config.headRef, lockfilePath), kind, regCfg);
       baseLock = parseAnyLockfile(readGitFileAtRef(config.baseRef, lockfilePath), kind, regCfg);
     }
     diffSummary = {
-      ...diffDirectLockfileVersions(baseLock, headLock, { allowPackages: config.allowPackages }),
+      ...diffDirectLockfileVersions(baseLock, headLock, {
+        allowPackages: config.allowPackages,
+        publicRegistry,
+      }),
       ...(newlyAddedLockfile ? { newlyAddedLockfile: true } : {}),
+      ...(deletedLockfile ? { deletedLockfile: true } : {}),
     };
     candidatePairs = diffSummary.upgraded;
   } else {
@@ -850,7 +938,10 @@ function printReviewHelp() {
 Local-first PR dependency review for package-lock.json, pnpm-lock.yaml, uv.lock,
 requirements.txt, Cargo.lock, and go.mod (direct deps only).
 Default mode is local preview (0 network calls). Pass --send to query GivAgent read-only MCP
-for up to ${MAX_REMOTE_PAIRS} public version pairs (private registries detected via lockfile, .npmrc, pip config, or registry env vars, workspaces, aliases, and non-allowlisted @scopes or Go modules are excluded locally).
+for up to ${MAX_REMOTE_PAIRS} proven-public version pairs. Lockfiles without per-package public registry URLs
+(pnpm-lock.yaml, requirements.txt, go.mod) are skipped by default unless you opt in with --public-registry
+or --allow <pkg>. Private config (.npmrc, pnpm-workspace.yaml, pip.conf), registry/GOPRIVATE env vars,
+workspaces, aliases, and unknown @scopes are always excluded locally.
 
 Options:
   --lockfile <path>        Lockfile path or format hint (auto-detected from filename if omitted)
@@ -859,7 +950,8 @@ Options:
   --base-file <path>       Read base lockfile directly from disk
   --head-file <path>       Read head lockfile directly from disk
   --pair <from,to>         Review one exact pair: <eco>:<pkg>@<from>,<eco>:<pkg>@<to>
-  --allow <pkg1,pkg2>      Explicit allowlist (required to include custom/private @scoped packages)
+  --allow <pkg1,pkg2>      Explicit allowlist for custom @scoped packages or unproven lockfile entries
+  --public-registry        Declare this repo uses only public registries (for pnpm-lock.yaml, requirements.txt, go.mod)
   --max <1..5>             Max public pairs to query sequentially (default ${MAX_REMOTE_PAIRS}, cap ${MAX_REMOTE_PAIRS})
   --send                   Send approved public version pairs to /mcp/readonly
   --summary-file <path>    Append compact Markdown summary to a file (e.g. GitHub Job Summary)
@@ -878,6 +970,7 @@ export async function runReviewCli(argv, deps = {}) {
   let headFile = null;
   let pairArg = null;
   let allowRaw = null;
+  let publicRegistry = false;
   let maxPairs = MAX_REMOTE_PAIRS;
   let send = false;
   let jsonOut = false;
@@ -890,6 +983,7 @@ export async function runReviewCli(argv, deps = {}) {
     const a = argv[i];
     if (a === "--help" || a === "-h") { printReviewHelp(); return 0; }
     if (a === "--send") { send = true; continue; }
+    if (a === "--public-registry") { publicRegistry = true; continue; }
     if (a === "--json") { jsonOut = true; continue; }
     if (a === "--fail-on-risk") { failOnRisk = true; continue; }
     if (a === "--lockfile") { lockfilePath = argv[++i] ?? ""; continue; }
@@ -918,6 +1012,7 @@ export async function runReviewCli(argv, deps = {}) {
         headFile,
         pairArg,
         allowPackages: allowRaw ? allowRaw.split(",").map((s) => s.trim()).filter(Boolean) : undefined,
+        publicRegistry,
         maxPairs,
         send,
         endpoint,

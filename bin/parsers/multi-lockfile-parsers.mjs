@@ -3,7 +3,7 @@
 // Cargo.lock (cargo), and go.mod (go). Enforces 2 MiB size cap and strict public-registry
 // filtering so private/workspace/path/git packages never leave the local machine.
 
-import { isVerifiedPublicGoModule, isVerifiedPublicNpmScope } from "./public-scopes.mjs";
+import { isVerifiedPublicNpmScope } from "./public-scopes.mjs";
 
 export const MAX_LOCKFILE_BYTES = 2 * 1024 * 1024;
 export const SUPPORTED_LOCKFILE_FILES = [
@@ -107,9 +107,78 @@ function isStrictPublicNpmRegistryUrl(rawUrl) {
   }
 }
 
-export function parseNpmrcRegistryPolicy(npmrcTexts = [], env = typeof process !== "undefined" ? process.env : {}) {
-  let defaultRegistryPrivate = false;
-  const privateScopes = new Set();
+function parsePnpmWorkspaceRegistryYaml(text, state) {
+  let inRegistries = false;
+  let regIndent = -1;
+
+  const applyRegistryEntry = (rawKey, rawVal) => {
+    const key = unquoteScalar(rawKey).trim().toLowerCase();
+    const val = unquoteScalar(rawVal).trim();
+    if (!key || !val) return;
+    if (key === "default" || key === "registry") {
+      if (!isStrictPublicNpmRegistryUrl(val)) state.defaultRegistryPrivate = true;
+      return;
+    }
+    if (key.startsWith("@")) {
+      const scope = key.endsWith(":registry") ? key.slice(0, -":registry".length) : key;
+      if (scope && !isStrictPublicNpmRegistryUrl(val)) state.privateScopes.add(scope);
+    }
+  };
+
+  for (const rawLine of text.replace(/\r\n/g, "\n").split("\n")) {
+    const stripped = rawLine.split("#")[0] ?? "";
+    const trimmed = stripped.trim();
+    if (!trimmed) continue;
+    const indent = rawLine.length - rawLine.trimStart().length;
+
+    if (indent === 0) {
+      inRegistries = false;
+      regIndent = -1;
+      const colon = trimmed.indexOf(":");
+      if (colon <= 0) continue;
+      const key = unquoteScalar(trimmed.slice(0, colon)).trim().toLowerCase();
+      const val = trimmed.slice(colon + 1).trim();
+      if (key === "registries") {
+        if (val.startsWith("{") && val.endsWith("}")) {
+          for (const part of val.slice(1, -1).split(",")) {
+            const c = part.indexOf(":");
+            if (c > 0) applyRegistryEntry(part.slice(0, c), part.slice(c + 1));
+          }
+        } else {
+          inRegistries = true;
+        }
+        continue;
+      }
+      if (key === "registry") {
+        if (!isStrictPublicNpmRegistryUrl(val)) state.defaultRegistryPrivate = true;
+      } else if ((key === "alwaysauth" || key === "always-auth") && unquoteScalar(val).toLowerCase() === "true") {
+        state.defaultRegistryPrivate = true;
+      } else if (key.startsWith("@") && key.endsWith(":registry")) {
+        const scope = key.slice(0, -":registry".length);
+        if (scope && !isStrictPublicNpmRegistryUrl(val)) state.privateScopes.add(scope);
+      }
+      continue;
+    }
+
+    if (inRegistries) {
+      if (regIndent === -1) regIndent = indent;
+      if (indent < regIndent) {
+        inRegistries = false;
+        regIndent = -1;
+        continue;
+      }
+      const colon = trimmed.indexOf(":");
+      if (colon > 0) applyRegistryEntry(trimmed.slice(0, colon), trimmed.slice(colon + 1));
+    }
+  }
+}
+
+export function parseNpmrcRegistryPolicy(
+  npmrcTexts = [],
+  env = typeof process !== "undefined" ? process.env : {},
+  pnpmWorkspaceTexts = [],
+) {
+  const state = { defaultRegistryPrivate: false, privateScopes: new Set() };
 
   const inspectLine = (rawLine) => {
     const line = String(rawLine ?? "").split(/[;#]/)[0]?.trim() ?? "";
@@ -119,12 +188,12 @@ export function parseNpmrcRegistryPolicy(npmrcTexts = [], env = typeof process !
     const key = line.slice(0, eq).trim().toLowerCase();
     const val = line.slice(eq + 1).trim();
     if (key === "registry") {
-      if (!isStrictPublicNpmRegistryUrl(val)) defaultRegistryPrivate = true;
+      if (!isStrictPublicNpmRegistryUrl(val)) state.defaultRegistryPrivate = true;
     } else if (key.startsWith("@") && key.endsWith(":registry")) {
       const scope = key.slice(0, -":registry".length);
-      if (scope && !isStrictPublicNpmRegistryUrl(val)) privateScopes.add(scope);
+      if (scope && !isStrictPublicNpmRegistryUrl(val)) state.privateScopes.add(scope);
     } else if (key === "always-auth" && val.toLowerCase() === "true") {
-      defaultRegistryPrivate = true;
+      state.defaultRegistryPrivate = true;
     }
   };
 
@@ -133,22 +202,38 @@ export function parseNpmrcRegistryPolicy(npmrcTexts = [], env = typeof process !
     for (const line of text.replace(/\r\n/g, "\n").split("\n")) inspectLine(line);
   }
 
+  for (const text of Array.isArray(pnpmWorkspaceTexts) ? pnpmWorkspaceTexts : []) {
+    if (typeof text !== "string") continue;
+    parsePnpmWorkspaceRegistryYaml(text, state);
+  }
+
   if (env && typeof env === "object") {
     for (const [rawKey, rawVal] of Object.entries(env)) {
       if (typeof rawVal !== "string" || !rawVal.trim()) continue;
       const lowerKey = rawKey.toLowerCase();
-      if (lowerKey === "npm_config_registry") {
-        if (!isStrictPublicNpmRegistryUrl(rawVal)) defaultRegistryPrivate = true;
-      } else if (lowerKey === "npm_config_always_auth" && rawVal.trim().toLowerCase() === "true") {
-        defaultRegistryPrivate = true;
-      } else if (lowerKey.startsWith("npm_config_@") && lowerKey.endsWith(":registry")) {
-        const scope = lowerKey.slice("npm_config_".length, -":registry".length);
-        if (scope && !isStrictPublicNpmRegistryUrl(rawVal)) privateScopes.add(scope);
+      if (lowerKey === "npm_config_registry" || lowerKey === "pnpm_config_registry") {
+        if (!isStrictPublicNpmRegistryUrl(rawVal)) state.defaultRegistryPrivate = true;
+      } else if (
+        (lowerKey === "npm_config_always_auth" || lowerKey === "pnpm_config_always_auth") &&
+        rawVal.trim().toLowerCase() === "true"
+      ) {
+        state.defaultRegistryPrivate = true;
+      } else if (lowerKey === "npm_config_userconfig" || lowerKey === "pnpm_config_userconfig") {
+        // Fail closed on custom external userconfig path without opening potentially secret-bearing files.
+        state.defaultRegistryPrivate = true;
+      } else if (
+        (lowerKey.startsWith("npm_config_@") || lowerKey.startsWith("pnpm_config_@")) &&
+        (lowerKey.endsWith(":registry") || lowerKey.endsWith("_registry"))
+      ) {
+        const prefixLen = lowerKey.startsWith("pnpm_config_") ? "pnpm_config_".length : "npm_config_".length;
+        const suffixLen = lowerKey.endsWith(":registry") ? ":registry".length : "_registry".length;
+        const scope = lowerKey.slice(prefixLen, -suffixLen);
+        if (scope && !isStrictPublicNpmRegistryUrl(rawVal)) state.privateScopes.add(scope);
       }
     }
   }
 
-  return { defaultRegistryPrivate, privateScopes };
+  return state;
 }
 
 function versionTrackKey(sem) {
@@ -265,62 +350,176 @@ function collectNonPublicPnpmResolutions(lines) {
   return { nonPublicNames, nonPublicExact, publicTarballExact };
 }
 
-// Parses pnpm-lock.yaml (v6 and v9) across root and sub-workspace importers.
+function stripTrailingJsonCommas(rawJson) {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < rawJson.length; i += 1) {
+    const ch = rawJson[i];
+    if (inString) {
+      out += ch;
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === ",") {
+      let j = i + 1;
+      while (j < rawJson.length && /\s/.test(rawJson[j])) j += 1;
+      if (rawJson[j] === "}" || rawJson[j] === "]") continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function collectNonPublicPnpmJsonResolutions(packagesObj) {
+  const nonPublicNames = new Set();
+  const nonPublicExact = new Set();
+  const publicTarballExact = new Set();
+  if (!packagesObj || typeof packagesObj !== "object" || Array.isArray(packagesObj)) {
+    return { nonPublicNames, nonPublicExact, publicTarballExact };
+  }
+  for (const [rawKey, meta] of Object.entries(packagesObj)) {
+    if (!meta || typeof meta !== "object") continue;
+    const current = parsePnpmPackageEntryKey(rawKey);
+    if (!current) continue;
+    const res = meta.resolution && typeof meta.resolution === "object" ? meta.resolution : meta;
+    const tarball = typeof res.tarball === "string" ? res.tarball : typeof meta.tarball === "string" ? meta.tarball : null;
+    if (tarball) {
+      if (!isPublicNpmRegistryTarballUrl(tarball)) {
+        nonPublicNames.add(current.name);
+        if (current.version) nonPublicExact.add(`${current.name}@${current.version}`);
+      } else if (current.version) {
+        publicTarballExact.add(`${current.name}@${current.version}`);
+      }
+    }
+    const resType = String(res.type ?? meta.type ?? "").toLowerCase();
+    if (
+      res.directory ||
+      res.repo ||
+      res.commit ||
+      meta.directory ||
+      meta.repo ||
+      meta.commit ||
+      resType === "git" ||
+      resType === "directory"
+    ) {
+      nonPublicNames.add(current.name);
+      if (current.version) nonPublicExact.add(`${current.name}@${current.version}`);
+    }
+  }
+  return { nonPublicNames, nonPublicExact, publicTarballExact };
+}
+
+function isSupportedYamlPnpmVersion(rawVer) {
+  const v = unquoteScalar(String(rawVer ?? "")).trim();
+  return /^(?:6|9)(?:\.\d+)*$/.test(v);
+}
+
+function isSupportedJsonPnpmVersion(rawVer) {
+  const v = unquoteScalar(String(rawVer ?? "")).trim();
+  return /^13(?:\.\d+)*$/.test(v);
+}
+
+// Parses pnpm-lock.yaml (v6, v9 YAML and v13 JSON/flow multi-document format) across root and workspaces.
 export function parsePnpmLockfile(rawText, options = {}) {
   assertByteCap(rawText, "pnpm-lock.yaml", options.maxBytes);
-  const lines = rawText.replace(/\r\n/g, "\n").split("\n");
-  if (!lines.some((l) => /^lockfileVersion\s*:/.test(l.trim()))) {
+  const normalized = rawText.replace(/\r\n/g, "\n");
+  const rawDocs = normalized
+    .split(/^---\s*$/m)
+    .map((d) => d.trim())
+    .filter(Boolean);
+  if (rawDocs.length === 0) {
+    throw new Error("Invalid pnpm-lock.yaml: empty file.");
+  }
+
+  const npmrcPolicy =
+    options.npmrcPolicy ??
+    parseNpmrcRegistryPolicy(options.npmrcTexts ?? [], options.env, options.pnpmWorkspaceTexts ?? []);
+
+  const parsedJsonDocs = [];
+  const yamlDocs = [];
+  let sawAnyVersionHeader = false;
+
+  for (const docText of rawDocs) {
+    if (docText.startsWith("{")) {
+      let parsed;
+      try {
+        parsed = JSON.parse(stripTrailingJsonCommas(docText));
+      } catch (err) {
+        throw new Error(`Invalid pnpm-lock.yaml flow document: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("Invalid pnpm-lock.yaml flow document root.");
+      }
+      const ver = parsed.lockfileVersion;
+      if (ver === undefined || ver === null || String(ver).trim() === "") {
+        throw new Error("Invalid pnpm-lock.yaml: missing lockfileVersion header.");
+      }
+      sawAnyVersionHeader = true;
+      if (!isSupportedJsonPnpmVersion(ver)) {
+        throw new Error(`Unsupported pnpm-lock.yaml lockfileVersion (${String(ver)}); supported: 6.x, 9.x, 13.x.`);
+      }
+      parsedJsonDocs.push(parsed);
+      continue;
+    }
+
+    const docLines = docText.split("\n");
+    const verLine = docLines.find((l) => /^lockfileVersion\s*:/.test(l.trim()));
+    if (verLine) {
+      sawAnyVersionHeader = true;
+      const verVal = unquoteScalar(verLine.slice(verLine.indexOf(":") + 1).trim());
+      if (!isSupportedYamlPnpmVersion(verVal)) {
+        throw new Error(`Unsupported pnpm-lock.yaml lockfileVersion (${verVal}); supported: 6.x, 9.x, 13.x.`);
+      }
+      yamlDocs.push(docLines);
+    }
+  }
+
+  if (!sawAnyVersionHeader) {
     throw new Error("Invalid pnpm-lock.yaml: missing lockfileVersion header.");
   }
 
-  const npmrcPolicy = options.npmrcPolicy ?? parseNpmrcRegistryPolicy(options.npmrcTexts ?? [], options.env);
-  const { nonPublicNames, nonPublicExact, publicTarballExact } = collectNonPublicPnpmResolutions(lines);
   const directDeclared = new Map();
   const directInstalled = new Map();
   const directVersions = new Map();
   const majorsByPackage = new Map();
   const allPublicRegistryByPackage = new Map();
-  let inImporters = false;
-  let inImporter = false;
-  let importerIndent = -1;
-  let sectionIndent = -1;
-  let depIndent = -1;
-  let currentPkg = null;
-  let currentSpec = null;
-  let currentVer = null;
 
-  const flushPkg = () => {
-    if (!currentPkg) return;
-    const name = currentPkg;
-    const spec = currentSpec ?? "";
-    const verRaw = currentVer ?? "";
-    currentPkg = null;
-    currentSpec = null;
-    currentVer = null;
-
+  const recordDirectDep = (importerKey, name, spec, verRaw, resolutions) => {
     const strippedVer = stripPnpmPeerSuffix(verRaw);
     const isScoped = name.startsWith("@");
     const scope = isScoped && name.includes("/") ? name.slice(0, name.indexOf("/")).toLowerCase() : null;
-    const explicitPublicTarball = strippedVer ? publicTarballExact.has(`${name}@${strippedVer}`) : false;
+    const explicitPublicTarball = strippedVer ? resolutions.publicTarballExact.has(`${name}@${strippedVer}`) : false;
     const hasPrivateNpmrc =
       !explicitPublicTarball &&
       (npmrcPolicy.defaultRegistryPrivate || (scope !== null && npmrcPolicy.privateScopes.has(scope)));
     const hasPrivateTarball =
-      nonPublicNames.has(name) || (strippedVer ? nonPublicExact.has(`${name}@${strippedVer}`) : false);
-    const isNonPublic =
+      resolutions.nonPublicNames.has(name) ||
+      (strippedVer ? resolutions.nonPublicExact.has(`${name}@${strippedVer}`) : false);
+    const isPrivateConfirmed =
       hasPrivateNpmrc ||
       hasPrivateTarball ||
       isNonPublicNpmSpecifier(spec) ||
       isNonPublicNpmSpecifier(strippedVer) ||
       strippedVer.includes("/") ||
       !VALID_NPM_NAME_RE.test(name);
-    const cleanedVer = isNonPublic ? "" : strippedVer;
+    const cleanedVer = isPrivateConfirmed ? "" : strippedVer;
     const sem = cleanedVer ? parseStableVersion(cleanedVer, "npm") : null;
-    const isPublicRegistry = !isNonPublic;
+    const isProvenPublic = !isPrivateConfirmed && explicitPublicTarball;
     const scopeAllowed = !isScoped || isVerifiedPublicNpmScope(name);
 
     const prevAllPub = allPublicRegistryByPackage.get(name);
-    allPublicRegistryByPackage.set(name, prevAllPub === undefined ? isPublicRegistry : prevAllPub && isPublicRegistry);
+    allPublicRegistryByPackage.set(
+      name,
+      prevAllPub === undefined ? !isPrivateConfirmed : prevAllPub && !isPrivateConfirmed,
+    );
     if (sem) {
       let set = majorsByPackage.get(name);
       if (!set) {
@@ -333,13 +532,16 @@ export function parsePnpmLockfile(rawText, options = {}) {
     const entry = {
       ecosystem: "npm",
       name,
+      owner: importerKey,
       declaredSpec: spec || null,
       version: cleanedVer || verRaw || null,
       stableSemver: sem,
       isScoped,
-      isPublicRegistry,
-      isPublic: isPublicRegistry && scopeAllowed,
-      excludedReason: isNonPublic
+      isPrivateConfirmed,
+      isProvenPublic,
+      isPublicRegistry: isProvenPublic,
+      isPublic: isProvenPublic && scopeAllowed,
+      excludedReason: isPrivateConfirmed
         ? spec.startsWith("workspace:") || verRaw.startsWith("link:")
           ? "workspace_or_link"
           : spec.startsWith("npm:")
@@ -349,7 +551,9 @@ export function parsePnpmLockfile(rawText, options = {}) {
           ? "scoped_requires_allowlist"
           : !sem
             ? "prerelease_or_non_semver"
-            : null,
+            : !isProvenPublic
+              ? "unproven_public_registry"
+              : null,
     };
 
     let trackMap = directVersions.get(name);
@@ -357,12 +561,12 @@ export function parsePnpmLockfile(rawText, options = {}) {
       trackMap = new Map();
       directVersions.set(name, trackMap);
     }
-    const tKey = versionTrackKey(sem);
+    const tKey = `${importerKey}::${versionTrackKey(sem)}`;
     const prevTrack = trackMap.get(tKey);
     if (
       !prevTrack ||
-      !entry.isPublicRegistry ||
-      (prevTrack.isPublicRegistry &&
+      entry.isPrivateConfirmed ||
+      (!prevTrack.isPrivateConfirmed &&
         entry.stableSemver &&
         (!prevTrack.stableSemver || compareStableVersion(entry.stableSemver, prevTrack.stableSemver) > 0))
     ) {
@@ -375,101 +579,154 @@ export function parsePnpmLockfile(rawText, options = {}) {
       directInstalled.set(name, entry);
       return;
     }
-    // If any workspace importer uses a non-public resolution for this package, keep it blocked.
-    if (!entry.isPublicRegistry) {
+    // If any workspace importer uses a confirmed private resolution for this package, keep it blocked.
+    if (entry.isPrivateConfirmed) {
       directDeclared.set(name, spec || verRaw);
       directInstalled.set(name, entry);
       return;
     }
-    if (!existing.isPublicRegistry) return;
+    if (existing.isPrivateConfirmed) return;
     if (entry.stableSemver && (!existing.stableSemver || compareStableVersion(entry.stableSemver, existing.stableSemver) > 0)) {
       directDeclared.set(name, spec || verRaw);
       directInstalled.set(name, entry);
     }
   };
 
-  for (const rawLine of lines) {
-    const trimmed = rawLine.trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
-    const indent = rawLine.length - rawLine.trimStart().length;
-
-    if (indent === 0) {
-      flushPkg();
-      inImporters = trimmed === "importers:";
-      inImporter = false;
-      importerIndent = -1;
-      sectionIndent = -1;
-      depIndent = -1;
-      // Legacy pnpm v6 single-project root dependencies directly at top level
-      if (trimmed === "dependencies:" || trimmed === "devDependencies:") {
-        inImporter = true;
-        sectionIndent = 0;
-        depIndent = -1;
+  if (parsedJsonDocs.length > 0) {
+    for (const doc of parsedJsonDocs) {
+      const resolutions = collectNonPublicPnpmJsonResolutions(doc.packages);
+      const projects =
+        doc.projects && typeof doc.projects === "object" && !Array.isArray(doc.projects)
+          ? doc.projects
+          : doc.importers && typeof doc.importers === "object" && !Array.isArray(doc.importers)
+            ? doc.importers
+            : {};
+      for (const [importerKey, proj] of Object.entries(projects)) {
+        if (!proj || typeof proj !== "object") continue;
+        for (const section of ["dependencies", "devDependencies"]) {
+          const deps = proj[section];
+          if (!deps || typeof deps !== "object" || Array.isArray(deps)) continue;
+          for (const [pkgName, val] of Object.entries(deps)) {
+            if (typeof val === "string") {
+              recordDirectDep(importerKey, pkgName, val, val, resolutions);
+            } else if (val && typeof val === "object") {
+              const spec = typeof val.specifier === "string" ? val.specifier : "";
+              const ver = typeof val.version === "string" ? val.version : "";
+              recordDirectDep(importerKey, pkgName, spec, ver, resolutions);
+            }
+          }
+        }
       }
-      continue;
     }
+  } else {
+    for (const lines of yamlDocs) {
+      const resolutions = collectNonPublicPnpmResolutions(lines);
+      let inImporters = false;
+      let inImporter = false;
+      let currentImporter = ".";
+      let importerIndent = -1;
+      let sectionIndent = -1;
+      let depIndent = -1;
+      let currentPkg = null;
+      let currentSpec = null;
+      let currentVer = null;
 
-    if (inImporters) {
-      if (importerIndent === -1 || indent <= importerIndent) {
-        flushPkg();
-        if (trimmed.endsWith(":")) {
-          inImporter = true;
-          importerIndent = indent;
+      const flushPkg = () => {
+        if (!currentPkg) return;
+        const name = currentPkg;
+        const spec = currentSpec ?? "";
+        const verRaw = currentVer ?? "";
+        currentPkg = null;
+        currentSpec = null;
+        currentVer = null;
+        recordDirectDep(currentImporter, name, spec, verRaw, resolutions);
+      };
+
+      for (const rawLine of lines) {
+        const trimmed = rawLine.trim();
+        if (!trimmed || trimmed.startsWith("#")) continue;
+        const indent = rawLine.length - rawLine.trimStart().length;
+
+        if (indent === 0) {
+          flushPkg();
+          inImporters = trimmed === "importers:";
+          inImporter = false;
+          currentImporter = ".";
+          importerIndent = -1;
           sectionIndent = -1;
           depIndent = -1;
-        } else {
-          inImporter = false;
+          if (trimmed === "dependencies:" || trimmed === "devDependencies:") {
+            inImporter = true;
+            sectionIndent = 0;
+            depIndent = -1;
+          }
+          continue;
         }
-        continue;
+
+        if (inImporters) {
+          if (importerIndent === -1 || indent <= importerIndent) {
+            flushPkg();
+            if (trimmed.endsWith(":")) {
+              inImporter = true;
+              currentImporter = unquoteScalar(trimmed.slice(0, -1).trim()) || ".";
+              importerIndent = indent;
+              sectionIndent = -1;
+              depIndent = -1;
+            } else {
+              inImporter = false;
+            }
+            continue;
+          }
+        }
+
+        if (!inImporter) continue;
+
+        if (sectionIndent === -1 || indent <= sectionIndent) {
+          if (trimmed === "dependencies:" || trimmed === "devDependencies:") {
+            flushPkg();
+            sectionIndent = indent;
+            depIndent = -1;
+            continue;
+          }
+          if (sectionIndent !== -1 && indent <= sectionIndent) {
+            flushPkg();
+            sectionIndent = -1;
+            depIndent = -1;
+            continue;
+          }
+        }
+
+        if (sectionIndent === -1) continue;
+
+        if (depIndent === -1 || indent === depIndent) {
+          flushPkg();
+          const colonIdx = trimmed.indexOf(":");
+          if (colonIdx <= 0) continue;
+          const pkgKey = unquoteScalar(trimmed.slice(0, colonIdx));
+          const inlineVal = trimmed.slice(colonIdx + 1).trim();
+          depIndent = indent;
+          currentPkg = pkgKey;
+          if (inlineVal) {
+            currentSpec = unquoteScalar(inlineVal);
+            currentVer = unquoteScalar(inlineVal);
+            flushPkg();
+          }
+          continue;
+        }
+
+        if (currentPkg && indent > depIndent) {
+          const colonIdx = trimmed.indexOf(":");
+          if (colonIdx > 0) {
+            const k = trimmed.slice(0, colonIdx).trim();
+            const v = unquoteScalar(trimmed.slice(colonIdx + 1).trim());
+            if (k === "specifier") currentSpec = v;
+            else if (k === "version") currentVer = v;
+          }
+        }
       }
-    }
-
-    if (!inImporter) continue;
-
-    if (sectionIndent === -1 || indent <= sectionIndent) {
-      if (trimmed === "dependencies:" || trimmed === "devDependencies:") {
-        flushPkg();
-        sectionIndent = indent;
-        depIndent = -1;
-        continue;
-      }
-      if (sectionIndent !== -1 && indent <= sectionIndent) {
-        flushPkg();
-        sectionIndent = -1;
-        depIndent = -1;
-        continue;
-      }
-    }
-
-    if (sectionIndent === -1) continue;
-
-    if (depIndent === -1 || indent === depIndent) {
       flushPkg();
-      const colonIdx = trimmed.indexOf(":");
-      if (colonIdx <= 0) continue;
-      const pkgKey = unquoteScalar(trimmed.slice(0, colonIdx));
-      const inlineVal = trimmed.slice(colonIdx + 1).trim();
-      depIndent = indent;
-      currentPkg = pkgKey;
-      if (inlineVal) {
-        currentSpec = unquoteScalar(inlineVal);
-        currentVer = unquoteScalar(inlineVal);
-        flushPkg();
-      }
-      continue;
-    }
-
-    if (currentPkg && indent > depIndent) {
-      const colonIdx = trimmed.indexOf(":");
-      if (colonIdx > 0) {
-        const k = trimmed.slice(0, colonIdx).trim();
-        const v = unquoteScalar(trimmed.slice(colonIdx + 1).trim());
-        if (k === "specifier") currentSpec = v;
-        else if (k === "version") currentVer = v;
-      }
     }
   }
-  flushPkg();
 
   const multiMajorPackages = [];
   for (const [name, majors] of majorsByPackage.entries()) {
@@ -577,6 +834,8 @@ export function parseUvLockfile(rawText, options = {}) {
       version: ver,
       stableSemver: sem,
       isScoped: false,
+      isPrivateConfirmed: !isPublicPypi,
+      isProvenPublic: isPublicPypi,
       isPublicRegistry: isPublicPypi,
       isPublic: isPublicPypi,
       excludedReason: !isPublicPypi ? "non_public_registry" : !sem ? "prerelease_or_non_semver" : null,
@@ -671,7 +930,9 @@ export function hasNonPublicPipConfigOrEnv(pipConfigTexts = [], env = typeof pro
     if (noIdx && noIdx !== "0" && noIdx !== "false" && noIdx !== "no") return true;
     if (String(env.PIP_FIND_LINKS ?? "").trim()) return true;
     if (String(env.PIP_TRUSTED_HOST ?? "").trim()) return true;
-    for (const key of ["PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL"]) {
+    // Fail closed on custom external pip config path without opening potentially secret-bearing files.
+    if (String(env.PIP_CONFIG_FILE ?? "").trim()) return true;
+    for (const key of ["PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "PIP_PYPI_URL"]) {
       const val = String(env[key] ?? "").trim();
       if (!val) continue;
       for (const u of val.split(/\s+/).filter(Boolean)) {
@@ -690,7 +951,7 @@ export function hasNonPublicPipConfigOrEnv(pipConfigTexts = [], env = typeof pro
       const v = line.slice(eq + 1).trim();
       if (k === "no-index" && v && v.toLowerCase() !== "false" && v !== "0") return true;
       if (k === "find-links" || k === "trusted-host") return true;
-      if (k === "index-url" || k === "extra-index-url") {
+      if (k === "index-url" || k === "extra-index-url" || k === "pypi-url") {
         const urls = v.split(/\s+/).filter(Boolean);
         if (urls.length === 0 || urls.some((u) => !isStrictPublicPypiSimpleUrl(u))) return true;
       }
@@ -768,6 +1029,8 @@ export function parseRequirementsTxt(rawText, options = {}) {
         version: null,
         stableSemver: null,
         isScoped: false,
+        isPrivateConfirmed: true,
+        isProvenPublic: false,
         isPublicRegistry: false,
         isPublic: false,
         excludedReason: "non_public_registry",
@@ -783,7 +1046,6 @@ export function parseRequirementsTxt(rawText, options = {}) {
     if (!VALID_PYPI_NAME_RE.test(normName)) continue;
 
     const sem = parseStableVersion(rawVer, "pypi");
-    const isPublicRegistry = !hasCustomIndex;
     directDeclared.set(normName, `==${rawVer}`);
     directInstalled.set(normName, {
       ecosystem: "pypi",
@@ -792,9 +1054,15 @@ export function parseRequirementsTxt(rawText, options = {}) {
       version: rawVer,
       stableSemver: sem,
       isScoped: false,
-      isPublicRegistry,
-      isPublic: isPublicRegistry,
-      excludedReason: !isPublicRegistry ? "custom_index_url" : !sem ? "prerelease_or_non_semver" : null,
+      isPrivateConfirmed: hasCustomIndex,
+      isProvenPublic: false,
+      isPublicRegistry: false,
+      isPublic: false,
+      excludedReason: hasCustomIndex
+        ? "custom_index_url"
+        : !sem
+          ? "prerelease_or_non_semver"
+          : "unproven_public_registry",
     });
   }
 
@@ -838,7 +1106,7 @@ export function parseCargoLockfile(rawText, options = {}) {
         const re = /"([a-zA-Z0-9_-]+)(?:\s+([^\s"]+))?(?:\s+[^"]*)?"/g;
         let m;
         while ((m = re.exec(depsBody)) !== null) {
-          rootDeps.push({ name: m[1].toLowerCase(), version: m[2] ? m[2].trim() : null });
+          rootDeps.push({ owner: name, name: m[1].toLowerCase(), version: m[2] ? m[2].trim() : null });
         }
       }
       continue;
@@ -857,6 +1125,8 @@ export function parseCargoLockfile(rawText, options = {}) {
       version: ver,
       stableSemver: sem,
       isScoped: false,
+      isPrivateConfirmed: !isCratesIo,
+      isProvenPublic: isCratesIo,
       isPublicRegistry: isCratesIo,
       isPublic: isCratesIo,
       excludedReason: !isCratesIo ? "non_public_registry" : !sem ? "prerelease_or_non_semver" : null,
@@ -889,7 +1159,7 @@ export function parseCargoLockfile(rawText, options = {}) {
   const targets =
     rootDeps.length > 0
       ? rootDeps
-      : [...allCratesByName.entries()].flatMap(([name, list]) => list.map((e) => ({ name, version: e.version })));
+      : [...allCratesByName.entries()].flatMap(([name, list]) => list.map((e) => ({ owner: "root", name, version: e.version })));
 
   for (const dep of targets) {
     const candidates = allCratesByName.get(dep.name);
@@ -901,16 +1171,18 @@ export function parseCargoLockfile(rawText, options = {}) {
       trackMap = new Map();
       directVersions.set(dep.name, trackMap);
     }
-    const tKey = versionTrackKey(entry.stableSemver);
+    const owner = dep.owner ?? "root";
+    const tKey = `${owner}::${versionTrackKey(entry.stableSemver)}`;
+    const trackedEntry = { ...entry, owner };
     const prevTrack = trackMap.get(tKey);
     if (
       !prevTrack ||
-      !entry.isPublicRegistry ||
-      (prevTrack.isPublicRegistry &&
-        entry.stableSemver &&
-        (!prevTrack.stableSemver || compareStableVersion(entry.stableSemver, prevTrack.stableSemver) > 0))
+      trackedEntry.isPrivateConfirmed ||
+      (!prevTrack.isPrivateConfirmed &&
+        trackedEntry.stableSemver &&
+        (!prevTrack.stableSemver || compareStableVersion(trackedEntry.stableSemver, prevTrack.stableSemver) > 0))
     ) {
-      trackMap.set(tKey, entry);
+      trackMap.set(tKey, trackedEntry);
     }
 
     const existing = directInstalled.get(dep.name);
@@ -962,8 +1234,59 @@ export function parseCargoLockfile(rawText, options = {}) {
   };
 }
 
+function matchGoGlobSegment(pattern, value) {
+  let p = 0;
+  let v = 0;
+  let star = -1;
+  let match = 0;
+  while (v < value.length) {
+    if (p < pattern.length && (pattern[p] === "?" || pattern[p] === value[v])) {
+      p += 1;
+      v += 1;
+    } else if (p < pattern.length && pattern[p] === "*") {
+      star = p;
+      match = v;
+      p += 1;
+    } else if (star !== -1) {
+      p = star + 1;
+      match += 1;
+      v = match;
+    } else {
+      return false;
+    }
+  }
+  while (p < pattern.length && pattern[p] === "*") p += 1;
+  return p === pattern.length;
+}
+
+function matchGoPrefixPattern(rawPattern, modPath) {
+  const pattern = String(rawPattern ?? "").trim().replace(/\/+$/, "").toLowerCase();
+  const target = String(modPath ?? "").trim().replace(/\/+$/, "").toLowerCase();
+  if (!pattern || !target) return false;
+  const patParts = pattern.split("/");
+  const modParts = target.split("/");
+  if (modParts.length < patParts.length) return false;
+  for (let i = 0; i < patParts.length; i += 1) {
+    if (!matchGoGlobSegment(patParts[i], modParts[i])) return false;
+  }
+  return true;
+}
+
+export function isGoModulePrivateByEnv(modPath, env = typeof process !== "undefined" ? process.env : {}) {
+  if (!env || typeof env !== "object") return false;
+  for (const key of ["GOPRIVATE", "GONOPROXY", "GONOSUMDB"]) {
+    const raw = env[key];
+    if (typeof raw !== "string" || !raw.trim()) continue;
+    for (const pattern of raw.split(",")) {
+      if (matchGoPrefixPattern(pattern, modPath)) return true;
+    }
+  }
+  return false;
+}
+
 // Parses Go go.mod direct require lines (excludes // indirect and any module overridden by replace).
-// Uses strict public Go module allowlist so private github.com/<company>/<repo> paths never leak.
+// go.mod does not prove public registry provenance, so non-private modules stay unproven until
+// explicitly allowed via --allow <module> or --public-registry (replace and GOPRIVATE always block).
 export function parseGoModFile(rawText, options = {}) {
   assertByteCap(rawText, "go.mod", options.maxBytes);
   const lines = rawText.replace(/\r\n/g, "\n").split("\n");
@@ -1048,7 +1371,8 @@ export function parseGoModFile(rawText, options = {}) {
   for (const [mod, ver] of rawRequires) {
     const isReplaced = replaced.has(mod);
     const isValidMod = !isReplaced && VALID_GO_MOD_RE.test(mod);
-    const isVerifiedPublic = isValidMod && isVerifiedPublicGoModule(mod);
+    const isPrivateByEnv = isGoModulePrivateByEnv(mod, options.env);
+    const isPrivateConfirmed = isReplaced || !isValidMod || isPrivateByEnv;
     const sem = parseStableVersion(ver, "go");
     directDeclared.set(mod, ver);
     directInstalled.set(mod, {
@@ -1058,17 +1382,19 @@ export function parseGoModFile(rawText, options = {}) {
       version: ver,
       stableSemver: sem,
       isScoped: false,
-      isPublicRegistry: isValidMod,
-      isPublic: isVerifiedPublic,
+      isPrivateConfirmed,
+      isProvenPublic: false,
+      isPublicRegistry: false,
+      isPublic: false,
       excludedReason: isReplaced
         ? "go_replace_local"
-        : !isValidMod
-          ? "non_public_registry"
-          : !isVerifiedPublic
-            ? "go_module_requires_allowlist"
+        : isPrivateByEnv
+          ? "go_private_env"
+          : !isValidMod
+            ? "non_public_registry"
             : !sem
               ? "prerelease_or_non_semver"
-              : null,
+              : "unproven_public_registry",
     });
   }
 

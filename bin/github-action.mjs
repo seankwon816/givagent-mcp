@@ -1,4 +1,4 @@
-// Zero-dependency Node 20 GitHub Action entrypoint for uses: seankwon816/givagent-mcp@v5.
+// Zero-dependency Node 24 GitHub Action entrypoint for uses: seankwon816/givagent-mcp@v5.
 // Auto-detects changed lockfiles (package-lock.json, pnpm-lock.yaml, uv.lock, requirements.txt,
 // Cargo.lock, go.mod), fetches missing shallow commits when needed, queries /mcp/readonly only
 // for approved public upgrades (0 calls on clean PRs), writes GitHub Job Summary, optional
@@ -73,19 +73,34 @@ function detectChangedLockfile(baseRef, headRef, execFn = execFileSync) {
   let diffFailed = false;
   let diffError = null;
   try {
-    const out = execFn("git", ["diff", "--name-only", baseRef, headRef], {
+    const out = execFn("git", ["diff", "--name-status", baseRef, headRef], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
     });
-    const changed = out.split("\n").map((s) => s.trim()).filter(Boolean);
-    for (const supported of SUPPORTED_LOCKFILE_FILES) {
-      if (changed.includes(supported)) return { lockfilePath: supported, diffFailed: false, diffError: null };
+    const activeFiles = [];
+    const deletedFiles = [];
+    for (const rawLine of out.split("\n")) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const parts = line.split("\t");
+      const status = parts[0] ?? "";
+      const file = status.startsWith("R") || status.startsWith("C") ? parts[2] : parts[1];
+      if (!file) continue;
+      if (status.startsWith("D")) deletedFiles.push(file);
+      else activeFiles.push(file);
     }
-    for (const file of changed) {
-      const base = file.split("/").pop();
-      if (base && SUPPORTED_LOCKFILE_FILES.includes(base)) return { lockfilePath: file, diffFailed: false, diffError: null };
-    }
-    return { lockfilePath: null, diffFailed: false, diffError: null };
+    const pickFrom = (list) => {
+      for (const supported of SUPPORTED_LOCKFILE_FILES) {
+        if (list.includes(supported)) return supported;
+      }
+      for (const file of list) {
+        const base = file.split("/").pop();
+        if (base && SUPPORTED_LOCKFILE_FILES.includes(base)) return file;
+      }
+      return null;
+    };
+    const picked = pickFrom(activeFiles) ?? pickFrom(deletedFiles);
+    return { lockfilePath: picked, diffFailed: false, diffError: null };
   } catch (err) {
     diffFailed = true;
     diffError = err instanceof Error ? err.message : String(err);
@@ -99,7 +114,7 @@ async function upsertStickyPrComment({ token, repoFullName, prNumber, markdown, 
   const headers = {
     Authorization: `Bearer ${token}`,
     Accept: "application/vnd.github+json",
-    "User-Agent": "givagent-mcp-action/5.4.2",
+    "User-Agent": "givagent-mcp-action/5.4.3",
     "X-GitHub-Api-Version": "2022-11-28",
   };
   const body = `${STICKY_MARKER}\n${markdown}`;
@@ -156,6 +171,7 @@ export async function runGithubAction(deps = {}) {
   const detected = explicitLockfile ? { lockfilePath: explicitLockfile, diffFailed: false, diffError: null } : detectChangedLockfile(baseRef, headRef, execFn);
   const lockfilePath = detected.lockfilePath;
   const allowRaw = envInput("allow_packages", "");
+  const publicRegistry = isTruthy(envInput("public_registry", "false"));
   const maxPairs = Math.min(MAX_REMOTE_PAIRS, Math.max(1, Number(envInput("max_pairs", String(MAX_REMOTE_PAIRS))) || MAX_REMOTE_PAIRS));
   const postPrComment = isTruthy(envInput("post_pr_comment", "false"));
   const commentOnClean = isTruthy(envInput("comment_on_clean", "false"));
@@ -194,6 +210,7 @@ export async function runGithubAction(deps = {}) {
         headRef,
         lockfilePath,
         allowPackages: allowRaw ? allowRaw.split(",").map((s) => s.trim()).filter(Boolean) : undefined,
+        publicRegistry,
         maxPairs,
         send: true,
         endpoint,

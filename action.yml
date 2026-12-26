@@ -20,9 +20,13 @@ inputs:
     required: false
     default: ""
   allow_packages:
-    description: Optional comma-separated allowlist for custom or private @scoped packages.
+    description: Optional comma-separated allowlist for custom or private @scoped packages or unproven lockfile entries.
     required: false
     default: ""
+  public_registry:
+    description: Set to true to declare this repository uses only public registries for lockfiles without per-package registry URLs (pnpm-lock.yaml, requirements.txt, go.mod). Private config, env vars, and local/VCS entries always override this setting.
+    required: false
+    default: "false"
   max_pairs:
     description: Maximum public upgraded pairs to query sequentially per run (1 to 5).
     required: false

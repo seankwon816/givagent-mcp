@@ -9,6 +9,7 @@ export const VERIFIED_PUBLIC_NPM_SCOPES = new Set([
   "@angular",
   "@anthropic-ai",
   "@apollo",
+  "@astrojs",
   "@aws-sdk",
   "@babel",
   "@biomejs",
@@ -62,9 +63,10 @@ export function isVerifiedPublicNpmScope(pkgName) {
   return VERIFIED_PUBLIC_NPM_SCOPES.has(scope);
 }
 
-// Canonical public Go module domains (not multi-tenant private code hosts) and
-// curated public GitHub organizations so private github.com/<company>/<repo>
-// modules are never sent or emitted unless explicitly approved via --allow.
+// Canonical public Go module domains and well-known open-source GitHub orgs.
+// Note: go.mod does not prove proxy.golang.org origin and any GitHub org can host
+// private repos, so go.mod entries are treated as unproven by default until the user
+// opts in with --allow <module> or --public-registry (public_registry: true).
 export const VERIFIED_PUBLIC_GO_DOMAINS = [
   "golang.org/x/",
   "google.golang.org/",

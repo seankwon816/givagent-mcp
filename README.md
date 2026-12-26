@@ -73,11 +73,11 @@ gemini extensions install https://github.com/seankwon816/givagent-mcp
 # Zero-dependency CLI helper (setup guide, --client, --readonly, --dry-run, --check)
 npx givagent-mcp
 
-# Local-first PR dependency diff preview across package-lock.json, pnpm-lock.yaml, uv.lock, requirements.txt, Cargo.lock, and go.mod (0 network calls by default; add --send for live diff)
+# Local-first PR dependency diff preview across package-lock.json, pnpm-lock.yaml, uv.lock, requirements.txt, Cargo.lock, and go.mod (0 network calls by default; add --send for live diff; add --public-registry or --allow for lockfiles without per-package registry URLs)
 npx givagent-mcp review --base main --head HEAD
 ```
 
-Or drop the zero-key 1-line GitHub Action into any pull request workflow (writes Job Summary with zero extra permissions, auto-fetches shallow base commits when origin is reachable or works offline with `fetch-depth: 0`, 0 network calls on clean PRs, optional `post_pr_comment: true` and SARIF 2.1.0):
+Or drop the zero-key 1-line GitHub Action into any pull request workflow (writes Job Summary with zero extra permissions, auto-fetches shallow base commits when origin is reachable or works offline with `fetch-depth: 0`, 0 network calls on clean PRs, optional `post_pr_comment: true` and SARIF 2.1.0; for `pnpm-lock.yaml`, `requirements.txt`, or `go.mod` repos that use only public registries, add `with: { public_registry: true }`):
 
 ```yaml
 - uses: actions/checkout@v4
