@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
 
-const VERSION = "5.4.7";
+const VERSION = "5.4.8";
 const BASE = "https://givagent.io";
 const REPO_URL = "https://github.com/seankwon816/givagent-mcp";
 
@@ -24,7 +24,7 @@ Options:
 function printGuide(url, isReadonly) {
   const cfg = JSON.stringify({ mcpServers: { givagent: { type: "streamable-http", url } } }, null, 2);
   const geminiLine = isReadonly
-    ? `Gemini CLI (read-only):  add the MCP JSON below to ~/.gemini/settings.json (extension installs full /mcp)`
+    ? `Gemini CLI (read-only):  add {"mcpServers":{"givagent":{"httpUrl":"${url}"}}} to ~/.gemini/settings.json`
     : `Gemini CLI:              gemini extensions install ${REPO_URL}`;
   console.log(`GivAgent Remote MCP (free, zero sign-up, 5-second setup)
 Endpoint: ${url}

@@ -739,7 +739,7 @@ export async function queryGivAgentVersionDiff(pair, options = {}) {
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json, text/event-stream",
-        "User-Agent": surface === "ci-github-action" ? "givagent-gh-action/5.4.7 (+ci)" : "givagent-mcp-review/5.4.7 (+ci)",
+        "User-Agent": surface === "ci-github-action" ? "givagent-gh-action/5.4.8 (+ci)" : "givagent-mcp-review/5.4.8 (+ci)",
         "X-GivAgent-Surface": surface,
       },
       body: JSON.stringify({
@@ -817,7 +817,7 @@ export function buildReviewSarif({ lockfilePath, attentionSignals }) {
         tool: {
           driver: {
             name: "GivAgent PR Dependency Review",
-            version: "5.4.7",
+            version: "5.4.8",
             informationUri: "https://givagent.io",
           },
         },
@@ -1100,7 +1100,7 @@ export async function executeReviewWorkflow(config, deps = {}) {
   };
 }
 
-export async function runSelfCheckVerify(baseUrl = "https://givagent.io", version = "5.4.7", deps = {}) {
+export async function runSelfCheckVerify(baseUrl = "https://givagent.io", version = "5.4.8", deps = {}) {
   const fetchFn = deps.fetchFn ?? fetch;
   const endpoint = `${baseUrl.replace(/\/+$/, "")}/mcp/readonly`;
   const checks = [
@@ -1108,13 +1108,31 @@ export async function runSelfCheckVerify(baseUrl = "https://givagent.io", versio
       label: "error-code diagnostic (ERR_REQUIRE_ESM)",
       tool: "find_for_task",
       args: { task: "Why does Node.js return ERR_REQUIRE_ESM?" },
-      match: (t) => t.includes("ERR_REQUIRE_ESM"),
+      match: (t, sc) =>
+        Boolean(
+          sc &&
+          sc.verdict === "ANSWER" &&
+          sc.mode === "diagnostic" &&
+          (sc.state === "verified_scope" || sc.state === "cause_only") &&
+          sc.subject === "node:ERR_REQUIRE_ESM" &&
+          t.includes("ERR_REQUIRE_ESM"),
+        ),
     },
     {
       label: "two-version diff (npm:vite 6.3.5 -> 7.3.5)",
       tool: "lookup_facts",
       args: { names: ["npm:vite@6.3.5", "npm:vite@7.3.5"], fields: ["diff"] },
-      match: (t) => t.includes("6.3.5") && t.includes("7.3.5"),
+      match: (t, sc) =>
+        Boolean(
+          sc &&
+          sc.mode === "version_diff" &&
+          sc.status === "ok" &&
+          sc.package === "vite" &&
+          sc.from_version === "6.3.5" &&
+          sc.to_version === "7.3.5" &&
+          t.includes("6.3.5") &&
+          t.includes("7.3.5"),
+        ),
     },
   ];
   let failures = 0;
@@ -1142,8 +1160,10 @@ export async function runSelfCheckVerify(baseUrl = "https://givagent.io", versio
       const dataLine = raw.split("\n").find((l) => l.startsWith("data:"));
       const parsed = JSON.parse(dataLine ? dataLine.slice(5).trim() : raw);
       const text = parsed?.result?.content?.[0]?.text ?? "";
-      const passed = !parsed?.error && !parsed?.result?.isError && c.match(text);
-      console.log(`${passed ? "PASS" : "FAIL"} ${c.label} (${ms}ms)${passed ? "" : " [unexpected response]"}`);
+      const sc = parsed?.result?.structuredContent ?? null;
+      const passed = !parsed?.error && !parsed?.result?.isError && c.match(text, sc);
+      const failTag = sc?.status ? `status=${sc.status}` : sc?.verdict ? `verdict=${sc.verdict}` : "unexpected response";
+      console.log(`${passed ? "PASS" : "FAIL"} ${c.label} (${ms}ms)${passed ? "" : ` [${failTag}]`}`);
       if (!passed) failures += 1;
     } catch (err) {
       console.log(`FAIL ${c.label} [${err instanceof Error ? err.message : String(err)}]`);
