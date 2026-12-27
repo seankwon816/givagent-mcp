@@ -739,7 +739,7 @@ export async function queryGivAgentVersionDiff(pair, options = {}) {
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json, text/event-stream",
-        "User-Agent": surface === "ci-github-action" ? "givagent-gh-action/5.4.8 (+ci)" : "givagent-mcp-review/5.4.8 (+ci)",
+        "User-Agent": surface === "ci-github-action" ? "givagent-gh-action/5.4.9 (+ci)" : "givagent-mcp-review/5.4.9 (+ci)",
         "X-GivAgent-Surface": surface,
       },
       body: JSON.stringify({
@@ -817,7 +817,7 @@ export function buildReviewSarif({ lockfilePath, attentionSignals }) {
         tool: {
           driver: {
             name: "GivAgent PR Dependency Review",
-            version: "5.4.8",
+            version: "5.4.9",
             informationUri: "https://givagent.io",
           },
         },
@@ -916,31 +916,42 @@ export function renderReviewMarkdown({ diffSummary, selectedPairs, remoteResults
     lines.push(`### ${eco}:${item.pair.name} ${item.pair.fromVersion} -> ${item.pair.toVersion}`);
     lines.push(`- ${rf.field}: ${rf.status ?? "unknown"} (${rf.from ?? "none"} -> ${rf.to ?? "none"})`);
     if (eco === "npm") {
+      const peerLabel = peers.length > 3 ? `peers (${Math.min(3, peers.length)} of ${peers.length} shown; +${peers.length - 3} more)` : "peers";
       const peerSummary =
         peers.length === 0
           ? "no declared peer changes"
           : peers.slice(0, 3).map((p) => `${p.peer} (${p.kind}: ${p.from_range ?? "none"} -> ${p.to_range ?? "none"})`).join("; ");
-      lines.push(`- peers: ${peerSummary}`);
+      lines.push(`- ${peerLabel}: ${peerSummary}`);
+    } else if (s.dependency_diff_available === false) {
+      lines.push(`- deps: not supported for ${eco} (runtime floor and OSV checked)`);
     } else if (deps.length > 0) {
+      const depLabel = deps.length > 3 ? `deps (${Math.min(3, deps.length)} of ${deps.length} shown; +${deps.length - 3} more)` : "deps";
       const depSummary = deps.slice(0, 3).map((d) => `${d.name} (${d.kind}: ${d.from_spec ?? "none"} -> ${d.to_spec ?? "none"})`).join("; ");
-      lines.push(`- deps: ${depSummary}`);
+      lines.push(`- ${depLabel}: ${depSummary}`);
     }
     const osvExtras = [];
+    const fromCount = typeof osv.from_advisory_count === "number" ? osv.from_advisory_count : null;
+    const toCount = typeof osv.to_advisory_count === "number" ? osv.to_advisory_count : null;
     const newIds = Array.isArray(osv.newly_introduced_ids) ? osv.newly_introduced_ids : [];
     const newTotal = typeof osv.newly_introduced_count === "number" ? osv.newly_introduced_count : newIds.length;
+    const resIds = Array.isArray(osv.resolved_ids) ? osv.resolved_ids : [];
+    const resTotal = typeof osv.resolved_count === "number" ? osv.resolved_count : resIds.length;
+    if (fromCount !== null && toCount !== null && (fromCount > 0 || toCount > 0)) {
+      osvExtras.push(`${fromCount} -> ${toCount} remaining, ${resTotal} resolved, ${newTotal} new`);
+    }
     if (newTotal > 0) {
       const shown = newIds.slice(0, 2).join(", ");
       const more = newTotal > 2 ? ` (+${newTotal - 2} more)` : "";
       osvExtras.push(`new (${newTotal}): ${shown}${more}`);
     }
-    const resIds = Array.isArray(osv.resolved_ids) ? osv.resolved_ids : [];
-    const resTotal = typeof osv.resolved_count === "number" ? osv.resolved_count : resIds.length;
     if (resTotal > 0) {
       const shown = resIds.slice(0, 2).join(", ");
       const more = resTotal > 2 ? ` (+${resTotal - 2} more)` : "";
       osvExtras.push(`resolved (${resTotal}): ${shown}${more}`);
     }
-    lines.push(`- osv: ${osv.from_status ?? "UNCHECKED"} -> ${osv.to_status ?? "UNCHECKED"}${osvExtras.length > 0 ? ` (${osvExtras.join(" | ")})` : ""} | metadata_complete: ${String(s.metadata_complete)}`);
+    const unverifiedAreas = Array.isArray(s.unverified_areas) ? s.unverified_areas : [];
+    const unverifiedPart = unverifiedAreas.length > 0 ? ` | unverified: ${unverifiedAreas.join(", ")}` : "";
+    lines.push(`- osv: ${osv.from_status ?? "UNCHECKED"} -> ${osv.to_status ?? "UNCHECKED"}${osvExtras.length > 0 ? ` (${osvExtras.join(" | ")})` : ""} | metadata_complete: ${String(s.metadata_complete)}${unverifiedPart}`);
     if (releases.length > 0) {
       lines.push(`- breaking: ${releases.slice(0, 2).map((r) => `[v${r.version}] ${r.summary}`).join("; ")}`);
     }
@@ -959,7 +970,7 @@ export function renderReviewMarkdown({ diffSummary, selectedPairs, remoteResults
     lines.push("");
     lines.push("<details><summary>Verify or fix in 1 turn with Claude Code / Cursor / Codex (free, 0 keys)</summary>");
     lines.push("");
-    lines.push("Connect once: `claude mcp add --transport http givagent https://givagent.io/mcp`");
+    lines.push("Connect once (read-only): `claude mcp add --transport http givagent https://givagent.io/mcp/readonly`");
     lines.push(`Prompt: \`Check diff ${first.eco}:${first.pair.name}@${first.pair.fromVersion} -> ${first.pair.toVersion} and matching gotchas via GivAgent.\``);
     lines.push(`Full receipt: https://givagent.io/pkg/${first.eco}/${encodedPkg}.md?utm_source=gh_pr_action`);
     lines.push("</details>");
@@ -1100,7 +1111,7 @@ export async function executeReviewWorkflow(config, deps = {}) {
   };
 }
 
-export async function runSelfCheckVerify(baseUrl = "https://givagent.io", version = "5.4.8", deps = {}) {
+export async function runSelfCheckVerify(baseUrl = "https://givagent.io", version = "5.4.9", deps = {}) {
   const fetchFn = deps.fetchFn ?? fetch;
   const endpoint = `${baseUrl.replace(/\/+$/, "")}/mcp/readonly`;
   const checks = [
@@ -1169,6 +1180,9 @@ export async function runSelfCheckVerify(baseUrl = "https://givagent.io", versio
       console.log(`FAIL ${c.label} [${err instanceof Error ? err.message : String(err)}]`);
       failures += 1;
     }
+  }
+  if (failures === 0) {
+    console.log("Server checks passed (2/2 read-only live MCP checks; local client config not inspected).");
   }
   return failures === 0 ? 0 : 1;
 }
