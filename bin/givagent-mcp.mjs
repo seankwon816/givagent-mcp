@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
 
-const VERSION = "5.4.9";
+const VERSION = "5.4.11";
 const BASE = "https://givagent.io";
 const REPO_URL = "https://github.com/seankwon816/givagent-mcp";
 
@@ -74,6 +74,7 @@ for (let i = 0; i < args.length; i += 1) {
 }
 const url = readonly ? `${BASE}/mcp/readonly` : `${BASE}/mcp`;
 const serverName = readonly ? "givagent-readonly" : "givagent";
+if (verify && client !== null) { console.error("Run --client and --verify separately."); process.exit(1); }
 if (check) await checkHealth();
 if (verify) { const { runSelfCheckVerify } = await import("./lockfile-review.mjs"); process.exit(await runSelfCheckVerify(BASE, VERSION)); }
 if (check) process.exit(0);

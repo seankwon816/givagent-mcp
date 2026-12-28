@@ -739,7 +739,7 @@ export async function queryGivAgentVersionDiff(pair, options = {}) {
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json, text/event-stream",
-        "User-Agent": surface === "ci-github-action" ? "givagent-gh-action/5.4.9 (+ci)" : "givagent-mcp-review/5.4.9 (+ci)",
+        "User-Agent": surface === "ci-github-action" ? "givagent-gh-action/5.4.11 (+ci)" : "givagent-mcp-review/5.4.11 (+ci)",
         "X-GivAgent-Surface": surface,
       },
       body: JSON.stringify({
@@ -817,7 +817,7 @@ export function buildReviewSarif({ lockfilePath, attentionSignals }) {
         tool: {
           driver: {
             name: "GivAgent PR Dependency Review",
-            version: "5.4.9",
+            version: "5.4.11",
             informationUri: "https://givagent.io",
           },
         },
@@ -861,7 +861,7 @@ export function renderReviewMarkdown({ diffSummary, selectedPairs, remoteResults
         `Skipped ${unprovenCount} package change(s) because ${lockKind} does not record per-package public registry URLs. If this repo uses only public registries, pass \`--public-registry\` (CLI) or set \`public_registry: true\` (GitHub Action), or opt in per package with \`--allow <pkg>\` / \`allow_packages\`. Detected repo-local private config, registry env vars, and local/VCS entries override these options.`,
       );
     }
-    if (diffSummary.multiMajorCoexistence.length > 0) {
+    if (Array.isArray(diffSummary.multiMajorCoexistence) && diffSummary.multiMajorCoexistence.length > 0) {
       const mm = diffSummary.multiMajorCoexistence
         .slice(0, 4)
         .map((m) => `${m.name} (majors ${m.majors.join(", ")})`)
@@ -979,6 +979,87 @@ export function renderReviewMarkdown({ diffSummary, selectedPairs, remoteResults
   return lines.join("\n");
 }
 
+export function detectChangedLockfiles(baseRef, headRef, execFn = execFileSync) {
+  try {
+    const out = execFn("git", ["diff", "--name-status", baseRef, headRef], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const activeFiles = [];
+    const deletedFiles = [];
+    for (const rawLine of out.split("\n")) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const parts = line.split("\t");
+      const status = parts[0] ?? "";
+      const file = status.startsWith("R") || status.startsWith("C") ? parts[2] : parts[1];
+      if (!file) continue;
+      if (status.startsWith("D")) deletedFiles.push(file);
+      else activeFiles.push(file);
+    }
+    const ordered = [];
+    const seen = new Set();
+    const pushSupported = (list) => {
+      for (const supported of SUPPORTED_LOCKFILE_FILES) {
+        if (list.includes(supported) && !seen.has(supported)) {
+          seen.add(supported);
+          ordered.push(supported);
+        }
+      }
+      for (const file of list) {
+        const base = file.split("/").pop();
+        if (base && SUPPORTED_LOCKFILE_FILES.includes(base) && !seen.has(file)) {
+          seen.add(file);
+          ordered.push(file);
+        }
+      }
+    };
+    pushSupported(activeFiles);
+    pushSupported(deletedFiles);
+    return { lockfilePaths: ordered, diffFailed: false, diffError: null };
+  } catch (err) {
+    return {
+      lockfilePaths: [],
+      diffFailed: true,
+      diffError: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+function diffSingleGitLockfile(lfPath, config, allowPackages, publicRegistry) {
+  const kind = detectLockfileKind(lfPath);
+  if (!kind) throw new Error(`Unsupported lockfile "${lfPath}". Supported: ${SUPPORTED_LOCKFILE_FILES.join(", ")}.`);
+  const regCfg = collectLocalRegistryConfigs({ lockfilePath: lfPath, baseRef: config.baseRef, headRef: config.headRef });
+  const headExists = gitPathExistsAtRef(config.headRef, lfPath);
+  const baseExists = gitPathExistsAtRef(config.baseRef, lfPath);
+  let baseLock;
+  let headLock;
+  let newlyAddedLockfile = false;
+  let deletedLockfile = false;
+  if (!headExists && gitCommitExists(config.headRef) && baseExists) {
+    try {
+      baseLock = parseAnyLockfile(readGitFileAtRef(config.baseRef, lfPath), kind, regCfg);
+    } catch {
+      baseLock = makeEmptyLockfile(kind, ecosystemForLockfileKind(kind));
+    }
+    headLock = makeEmptyLockfile(kind, baseLock.ecosystem);
+    deletedLockfile = true;
+  } else if (!baseExists && gitCommitExists(config.baseRef) && headExists) {
+    headLock = parseAnyLockfile(readGitFileAtRef(config.headRef, lfPath), kind, regCfg);
+    baseLock = makeEmptyLockfile(kind, headLock.ecosystem);
+    newlyAddedLockfile = true;
+  } else {
+    headLock = parseAnyLockfile(readGitFileAtRef(config.headRef, lfPath), kind, regCfg);
+    baseLock = parseAnyLockfile(readGitFileAtRef(config.baseRef, lfPath), kind, regCfg);
+  }
+  return {
+    ...diffDirectLockfileVersions(baseLock, headLock, { allowPackages, publicRegistry }),
+    lockfilePath: lfPath,
+    ...(newlyAddedLockfile ? { newlyAddedLockfile: true } : {}),
+    ...(deletedLockfile ? { deletedLockfile: true } : {}),
+  };
+}
+
 export async function executeReviewWorkflow(config, deps = {}) {
   const maxPairs = Math.min(MAX_REMOTE_PAIRS, Math.max(1, Number(config.maxPairs) || MAX_REMOTE_PAIRS));
   const allowSet = normalizeAllowSet(config.allowPackages);
@@ -986,6 +1067,9 @@ export async function executeReviewWorkflow(config, deps = {}) {
   let diffSummary = null;
   let candidatePairs = [];
   let lockfilePath = config.lockfilePath ?? null;
+  let filesDetected = 0;
+  let filesReviewed = 0;
+  let filesSkippedPrivate = 0;
 
   if (config.pairArg) {
     const parsedPair = parsePairSpec(config.pairArg);
@@ -1010,6 +1094,8 @@ export async function executeReviewWorkflow(config, deps = {}) {
                     : "Package in --pair is excluded by --allow.",
       );
     }
+    filesDetected = 1;
+    filesReviewed = 1;
     candidatePairs = [parsedPair];
   } else if (config.baseFile && config.headFile) {
     const kind = detectLockfileKind(lockfilePath || config.headFile || config.baseFile) ?? "package-lock.json";
@@ -1020,44 +1106,94 @@ export async function executeReviewWorkflow(config, deps = {}) {
       allowPackages: config.allowPackages,
       publicRegistry,
     });
+    filesDetected = 1;
+    filesReviewed = diffSummary.upgraded.length > 0 || diffSummary.excludedCount === 0 ? 1 : 0;
+    filesSkippedPrivate = diffSummary.upgraded.length === 0 && diffSummary.excludedCount > 0 ? 1 : 0;
     candidatePairs = diffSummary.upgraded;
   } else if (config.baseRef && config.headRef) {
-    lockfilePath = lockfilePath || "package-lock.json";
-    const kind = detectLockfileKind(lockfilePath);
-    if (!kind) throw new Error(`Unsupported lockfile "${lockfilePath}". Supported: ${SUPPORTED_LOCKFILE_FILES.join(", ")}.`);
-    const regCfg = collectLocalRegistryConfigs({ lockfilePath, baseRef: config.baseRef, headRef: config.headRef });
-    const headExists = gitPathExistsAtRef(config.headRef, lockfilePath);
-    const baseExists = gitPathExistsAtRef(config.baseRef, lockfilePath);
-    let baseLock;
-    let headLock;
-    let newlyAddedLockfile = false;
-    let deletedLockfile = false;
-    if (!headExists && gitCommitExists(config.headRef) && baseExists) {
-      try {
-        baseLock = parseAnyLockfile(readGitFileAtRef(config.baseRef, lockfilePath), kind, regCfg);
-      } catch {
-        // Legacy lockfile formats (e.g. npm v1 or pnpm 5.4) deleted in a PR have 0 upgrades and should not fail CI.
-        baseLock = makeEmptyLockfile(kind, ecosystemForLockfileKind(kind));
+    let targetLockfiles = Array.isArray(config.lockfilePaths) && config.lockfilePaths.length > 0
+      ? config.lockfilePaths.filter(Boolean)
+      : lockfilePath
+        ? [lockfilePath]
+        : [];
+    if (targetLockfiles.length === 0) {
+      const auto = detectChangedLockfiles(config.baseRef, config.headRef, deps.execFn ?? execFileSync);
+      if (auto.diffFailed) {
+        throw new Error(`Could not detect changed lockfiles between ${config.baseRef} and ${config.headRef}: ${auto.diffError ?? "git diff failed"}`);
       }
-      headLock = makeEmptyLockfile(kind, baseLock.ecosystem);
-      deletedLockfile = true;
-    } else if (!baseExists && gitCommitExists(config.baseRef) && headExists) {
-      headLock = parseAnyLockfile(readGitFileAtRef(config.headRef, lockfilePath), kind, regCfg);
-      baseLock = makeEmptyLockfile(kind, headLock.ecosystem);
-      newlyAddedLockfile = true;
-    } else {
-      headLock = parseAnyLockfile(readGitFileAtRef(config.headRef, lockfilePath), kind, regCfg);
-      baseLock = parseAnyLockfile(readGitFileAtRef(config.baseRef, lockfilePath), kind, regCfg);
+      targetLockfiles = auto.lockfilePaths;
     }
-    diffSummary = {
-      ...diffDirectLockfileVersions(baseLock, headLock, {
-        allowPackages: config.allowPackages,
-        publicRegistry,
-      }),
-      ...(newlyAddedLockfile ? { newlyAddedLockfile: true } : {}),
-      ...(deletedLockfile ? { deletedLockfile: true } : {}),
-    };
-    candidatePairs = diffSummary.upgraded;
+    filesDetected = targetLockfiles.length;
+    lockfilePath = targetLockfiles[0] ?? null;
+
+    if (targetLockfiles.length === 1) {
+      diffSummary = diffSingleGitLockfile(targetLockfiles[0], config, config.allowPackages, publicRegistry);
+      filesReviewed = diffSummary.upgraded.length > 0 || diffSummary.excludedCount === 0 ? 1 : 0;
+      filesSkippedPrivate = diffSummary.upgraded.length === 0 && diffSummary.excludedCount > 0 ? 1 : 0;
+      candidatePairs = diffSummary.upgraded;
+    } else if (targetLockfiles.length > 1) {
+      const perFile = targetLockfiles.map((lf) => diffSingleGitLockfile(lf, config, config.allowPackages, publicRegistry));
+      const mergedUpgraded = [];
+      const seenPairKeys = new Set();
+      let baseDirectCount = 0, headDirectCount = 0, baseEntryCount = 0, headEntryCount = 0, excludedCount = 0;
+      const added = [], removed = [], downgraded = [], multiMajorCoexistence = [], excludedReasons = {};
+      for (const s of perFile) {
+        baseDirectCount += s.baseDirectCount ?? 0;
+        headDirectCount += s.headDirectCount ?? 0;
+        baseEntryCount += s.baseEntryCount ?? 0;
+        headEntryCount += s.headEntryCount ?? 0;
+        excludedCount += s.excludedCount ?? 0;
+        if (s.upgraded.length > 0 || s.excludedCount === 0) filesReviewed += 1;
+        else filesSkippedPrivate += 1;
+        if (Array.isArray(s.added)) added.push(...s.added);
+        if (Array.isArray(s.removed)) removed.push(...s.removed);
+        if (Array.isArray(s.downgraded)) downgraded.push(...s.downgraded);
+        if (Array.isArray(s.multiMajorCoexistence)) multiMajorCoexistence.push(...s.multiMajorCoexistence);
+        for (const [k, v] of Object.entries(s.excludedReasons ?? {})) {
+          excludedReasons[k] = (excludedReasons[k] ?? 0) + v;
+        }
+        for (const pair of s.upgraded ?? []) {
+          const key = `${pair.ecosystem ?? "npm"}:${pair.name}@${pair.fromVersion}->${pair.toVersion}`;
+          if (!seenPairKeys.has(key)) {
+            seenPairKeys.add(key);
+            mergedUpgraded.push(pair);
+          }
+        }
+      }
+      diffSummary = {
+        lockfileKind: targetLockfiles.join(", "),
+        lockfilePaths: targetLockfiles,
+        baseDirectCount,
+        headDirectCount,
+        baseEntryCount,
+        headEntryCount,
+        upgraded: mergedUpgraded,
+        downgraded,
+        added,
+        removed,
+        multiMajorCoexistence,
+        excludedCount,
+        excludedReasons,
+      };
+      candidatePairs = mergedUpgraded;
+    } else {
+      diffSummary = {
+        lockfileKind: "none",
+        lockfilePaths: [],
+        baseDirectCount: 0,
+        headDirectCount: 0,
+        baseEntryCount: 0,
+        headEntryCount: 0,
+        upgraded: [],
+        downgraded: [],
+        added: [],
+        removed: [],
+        multiMajorCoexistence: [],
+        excludedCount: 0,
+        excludedReasons: {},
+      };
+      candidatePairs = [];
+    }
   } else {
     throw new Error("Provide --base <ref> --head <ref>, --base-file <f1> --head-file <f2>, or --pair <eco>:<pkg>@<from>,<eco>:<pkg>@<to>.");
   }
@@ -1091,6 +1227,40 @@ export async function executeReviewWorkflow(config, deps = {}) {
 
   const mode = config.send ? "live" : "preview";
   const attentionSignals = extractAttentionSignals(remoteResults);
+  const pairsTotalPublic = candidatePairs.length;
+  const pairsReviewed = selectedPairs.length;
+  const pairsCapped = Math.max(0, pairsTotalPublic - pairsReviewed);
+  const pairsAdded = Array.isArray(diffSummary?.added) ? diffSummary.added.length : 0;
+  const pairsRemoved = Array.isArray(diffSummary?.removed) ? diffSummary.removed.length : 0;
+  const pairsExcludedPrivate = diffSummary?.excludedCount ?? 0;
+  let coverageStatus = "complete";
+  if (filesDetected === 0 || (pairsTotalPublic === 0 && pairsAdded === 0 && pairsRemoved === 0 && pairsExcludedPrivate === 0)) {
+    coverageStatus = "no_changes";
+  } else if (pairsReviewed === 0 && (pairsExcludedPrivate > 0 || filesSkippedPrivate > 0)) {
+    coverageStatus = "skipped_all";
+  } else if (
+    pairsCapped > 0 ||
+    failedLookups > 0 ||
+    pairsExcludedPrivate > 0 ||
+    filesSkippedPrivate > 0 ||
+    pairsAdded > 0 ||
+    pairsRemoved > 0
+  ) {
+    coverageStatus = "partial";
+  }
+  const coverage = {
+    status: coverageStatus,
+    filesDetected,
+    filesReviewed,
+    filesSkippedPrivate,
+    pairsTotalPublic,
+    pairsReviewed,
+    pairsCapped,
+    pairsAdded,
+    pairsRemoved,
+    pairsExcludedPrivate,
+    pairsFailed: failedLookups,
+  };
   const markdown = renderReviewMarkdown({ diffSummary, selectedPairs, remoteResults, mode });
 
   if (config.sarifFile) {
@@ -1100,6 +1270,8 @@ export async function executeReviewWorkflow(config, deps = {}) {
 
   return {
     mode,
+    coverageStatus,
+    coverage,
     diffSummary,
     selectedPairs,
     remoteResults,
@@ -1111,7 +1283,7 @@ export async function executeReviewWorkflow(config, deps = {}) {
   };
 }
 
-export async function runSelfCheckVerify(baseUrl = "https://givagent.io", version = "5.4.9", deps = {}) {
+export async function runSelfCheckVerify(baseUrl = "https://givagent.io", version = "5.4.11", deps = {}) {
   const fetchFn = deps.fetchFn ?? fetch;
   const endpoint = `${baseUrl.replace(/\/+$/, "")}/mcp/readonly`;
   const checks = [
@@ -1289,6 +1461,8 @@ export async function runReviewCli(argv, deps = {}) {
       JSON.stringify(
         {
           mode: outcome.mode,
+          coverageStatus: outcome.coverageStatus,
+          coverage: outcome.coverage,
           diffSummary: outcome.diffSummary,
           selectedPairs: outcome.selectedPairs,
           remoteResults: outcome.remoteResults,

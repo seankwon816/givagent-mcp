@@ -10,9 +10,9 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   DEFAULT_READONLY_ENDPOINT,
+  detectChangedLockfiles,
   executeReviewWorkflow,
   MAX_REMOTE_PAIRS,
-  SUPPORTED_LOCKFILE_FILES,
 } from "./lockfile-review.mjs";
 
 const STICKY_MARKER = "<!-- givagent-pr-dependency-review -->";
@@ -69,52 +69,13 @@ export function ensureGitRefAvailable(ref, execFn = execFileSync) {
   }
 }
 
-function detectChangedLockfile(baseRef, headRef, execFn = execFileSync) {
-  let diffFailed = false;
-  let diffError = null;
-  try {
-    const out = execFn("git", ["diff", "--name-status", baseRef, headRef], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    const activeFiles = [];
-    const deletedFiles = [];
-    for (const rawLine of out.split("\n")) {
-      const line = rawLine.trim();
-      if (!line) continue;
-      const parts = line.split("\t");
-      const status = parts[0] ?? "";
-      const file = status.startsWith("R") || status.startsWith("C") ? parts[2] : parts[1];
-      if (!file) continue;
-      if (status.startsWith("D")) deletedFiles.push(file);
-      else activeFiles.push(file);
-    }
-    const pickFrom = (list) => {
-      for (const supported of SUPPORTED_LOCKFILE_FILES) {
-        if (list.includes(supported)) return supported;
-      }
-      for (const file of list) {
-        const base = file.split("/").pop();
-        if (base && SUPPORTED_LOCKFILE_FILES.includes(base)) return file;
-      }
-      return null;
-    };
-    const picked = pickFrom(activeFiles) ?? pickFrom(deletedFiles);
-    return { lockfilePath: picked, diffFailed: false, diffError: null };
-  } catch (err) {
-    diffFailed = true;
-    diffError = err instanceof Error ? err.message : String(err);
-  }
-  return { lockfilePath: null, diffFailed, diffError };
-}
-
 async function upsertStickyPrComment({ token, repoFullName, prNumber, markdown, fetchFn = fetch }) {
   if (!token || !repoFullName || !prNumber) return { posted: false, reason: "missing_pr_context" };
   const apiBase = (process.env.GITHUB_API_URL || "https://api.github.com").replace(/\/+$/, "");
   const headers = {
     Authorization: `Bearer ${token}`,
     Accept: "application/vnd.github+json",
-    "User-Agent": "givagent-mcp-action/5.4.9",
+    "User-Agent": "givagent-mcp-action/5.4.11",
     "X-GitHub-Api-Version": "2022-11-28",
   };
   const body = `${STICKY_MARKER}\n${markdown}`;
@@ -168,8 +129,10 @@ export async function runGithubAction(deps = {}) {
   ensureGitRefAvailable(headRef, execFn);
 
   const explicitLockfile = envInput("lockfile", "");
-  const detected = explicitLockfile ? { lockfilePath: explicitLockfile, diffFailed: false, diffError: null } : detectChangedLockfile(baseRef, headRef, execFn);
-  const lockfilePath = detected.lockfilePath;
+  const detected = explicitLockfile
+    ? { lockfilePaths: [explicitLockfile], diffFailed: false, diffError: null }
+    : detectChangedLockfiles(baseRef, headRef, execFn);
+  const lockfilePaths = detected.lockfilePaths;
   const allowRaw = envInput("allow_packages", "");
   const publicRegistry = isTruthy(envInput("public_registry", "false"));
   const maxPairs = Math.min(MAX_REMOTE_PAIRS, Math.max(1, Number(envInput("max_pairs", String(MAX_REMOTE_PAIRS))) || MAX_REMOTE_PAIRS));
@@ -197,9 +160,19 @@ export async function runGithubAction(deps = {}) {
     return 0;
   }
 
-  if (!lockfilePath) {
+  if (lockfilePaths.length === 0) {
     console.log("GivAgent PR Review: no supported lockfile changed. 0 network calls made.");
-    writeGithubOutputs({ upgraded_count: 0, risk_count: 0, failed_lookups: 0, review_status: "clean" });
+    writeGithubOutputs({
+      upgraded_count: 0,
+      risk_count: 0,
+      failed_lookups: 0,
+      review_status: "clean",
+      coverage_status: "no_changes",
+      files_detected: 0,
+      files_reviewed: 0,
+      pairs_capped: 0,
+      pairs_excluded_private: 0,
+    });
     return 0;
   }
 
@@ -208,7 +181,8 @@ export async function runGithubAction(deps = {}) {
       {
         baseRef,
         headRef,
-        lockfilePath,
+        lockfilePath: lockfilePaths[0],
+        lockfilePaths,
         allowPackages: allowRaw ? allowRaw.split(",").map((s) => s.trim()).filter(Boolean) : undefined,
         publicRegistry,
         maxPairs,
@@ -227,6 +201,11 @@ export async function runGithubAction(deps = {}) {
       risk_count: outcome.riskCount,
       failed_lookups: outcome.failedLookups,
       review_status: outcome.failedLookups > 0 ? "incomplete" : "ok",
+      coverage_status: outcome.coverageStatus,
+      files_detected: outcome.coverage.filesDetected,
+      files_reviewed: outcome.coverage.filesReviewed,
+      pairs_capped: outcome.coverage.pairsCapped,
+      pairs_excluded_private: outcome.coverage.pairsExcludedPrivate,
     });
 
     if (postPrComment && prCtx?.number && prCtx?.repoFullName && (outcome.riskCount > 0 || commentOnClean)) {

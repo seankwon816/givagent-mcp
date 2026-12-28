@@ -69,6 +69,16 @@ outputs:
     description: Number of dependency diff lookups that failed or could not be verified.
   review_status:
     description: Overall run status (ok, clean, incomplete, or error).
+  coverage_status:
+    description: Explicit coverage scope status (complete, partial, skipped_all, or no_changes).
+  files_detected:
+    description: Number of changed supported lockfiles detected in the PR.
+  files_reviewed:
+    description: Number of lockfiles reviewed without full privacy skip.
+  pairs_capped:
+    description: Number of public upgrade pairs omitted due to the max_pairs limit.
+  pairs_excluded_private:
+    description: Number of dependency entries excluded locally due to private or unproven registry rules.
 
 runs:
   using: node24
