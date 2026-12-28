@@ -12,7 +12,7 @@ Usage: npx givagent-mcp [options]
        npx givagent-mcp review --base <ref> --head <ref> [--send]
 
 Options:
-  --client <target>  Connect a client: claude, codex, vscode, cursor, add-mcp, json
+  --client <target>  Connect a client: claude, codex, vscode, cursor, gemini, add-mcp, json
   --readonly         Use read-only endpoint (${BASE}/mcp/readonly, 4 tools)
   --dry-run          Print the official client command without running it
   --check            Check live GivAgent API health (${BASE}/v1/health)
@@ -22,16 +22,17 @@ Options:
 }
 
 function printGuide(url, isReadonly) {
-  const cfg = JSON.stringify({ mcpServers: { givagent: { type: "streamable-http", url } } }, null, 2);
+  const name = isReadonly ? "givagent-readonly" : "givagent";
+  const cfg = JSON.stringify({ mcpServers: { [name]: { type: "streamable-http", url } } }, null, 2);
   const geminiLine = isReadonly
-    ? `Gemini CLI (read-only):  add {"mcpServers":{"givagent":{"httpUrl":"${url}"}}} to ~/.gemini/settings.json`
-    : `Gemini CLI:              gemini extensions install ${REPO_URL}`;
+    ? `Gemini CLI (read-only):  gemini mcp add --scope user --transport http ${name} ${url}`
+    : `Gemini CLI:              gemini mcp add --scope user --transport http ${name} ${url} (or: gemini extensions install ${REPO_URL})`;
   console.log(`GivAgent Remote MCP (free, zero sign-up, 5-second setup)
 Endpoint: ${url}
 
-Universal (24+ clients): npx -y add-mcp ${url} -n givagent
-Claude Code:             claude mcp add --transport http givagent ${url}
-OpenAI Codex:            codex mcp add givagent --url ${url}
+Universal (24+ clients): npx -y add-mcp ${url} -n ${name}
+Claude Code:             claude mcp add --scope user --transport http ${name} ${url}
+OpenAI Codex:            codex mcp add ${name} --url ${url}
 ${geminiLine}
 
 MCP JSON config:
@@ -72,20 +73,22 @@ for (let i = 0; i < args.length; i += 1) {
   console.error(`Unknown option: ${a}. Run with --help for usage.`); process.exit(1);
 }
 const url = readonly ? `${BASE}/mcp/readonly` : `${BASE}/mcp`;
+const serverName = readonly ? "givagent-readonly" : "givagent";
 if (check) await checkHealth();
 if (verify) { const { runSelfCheckVerify } = await import("./lockfile-review.mjs"); process.exit(await runSelfCheckVerify(BASE, VERSION)); }
 if (check) process.exit(0);
 if (client === null) { printGuide(url, readonly); process.exit(0); }
-if (client === "json") { console.log(JSON.stringify({ mcpServers: { givagent: { type: "streamable-http", url } } }, null, 2)); process.exit(0); }
+if (client === "json") { console.log(JSON.stringify({ mcpServers: { [serverName]: { type: "streamable-http", url } } }, null, 2)); process.exit(0); }
 const commands = {
-  claude: ["claude", ["mcp", "add", "--transport", "http", "givagent", url]],
-  codex: ["codex", ["mcp", "add", "givagent", "--url", url]],
-  vscode: ["code", ["--add-mcp", JSON.stringify({ name: "givagent", type: "http", url })]],
-  cursor: ["npx", ["-y", "add-mcp", url, "-n", "givagent", "-a", "cursor"]],
-  "add-mcp": ["npx", ["-y", "add-mcp", url, "-n", "givagent"]],
+  claude: ["claude", ["mcp", "add", "--scope", "user", "--transport", "http", serverName, url]],
+  codex: ["codex", ["mcp", "add", serverName, "--url", url]],
+  vscode: ["code", ["--add-mcp", JSON.stringify({ name: serverName, type: "http", url })]],
+  cursor: ["npx", ["-y", "add-mcp", url, "-n", serverName, "-a", "cursor"]],
+  gemini: ["gemini", ["mcp", "add", "--scope", "user", "--transport", "http", serverName, url]],
+  "add-mcp": ["npx", ["-y", "add-mcp", url, "-n", serverName]],
 };
 const target = commands[client];
-if (!target) { console.error(`Unsupported client "${client}". Choose: claude, codex, vscode, cursor, add-mcp, json.`); process.exit(1); }
+if (!target) { console.error(`Unsupported client "${client}". Choose: claude, codex, vscode, cursor, gemini, add-mcp, json.`); process.exit(1); }
 const [cmd, cmdArgs] = target;
 if (dryRun) { console.log([cmd, ...cmdArgs.map((s) => (s.includes("{") ? `'${s}'` : s))].join(" ")); process.exit(0); }
 try { execFileSync(cmd, cmdArgs, { stdio: "inherit" }); } catch (err) {

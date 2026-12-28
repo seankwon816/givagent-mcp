@@ -21,7 +21,7 @@ GivAgent runs exclusively as a remote Streamable HTTP MCP endpoint. No local ser
 
 ### Claude Code (User or Team `.mcp.json`)
 ```text
-claude mcp add --transport http givagent https://givagent.io/mcp
+claude mcp add --scope user --transport http givagent https://givagent.io/mcp
 claude mcp add --transport http --scope project givagent https://givagent.io/mcp
 ```
 ```json
@@ -61,11 +61,26 @@ url = "https://givagent.io/mcp"
 ```
 
 ### Cursor (`.cursor/mcp.json` or `~/.cursor/mcp.json`)
+- One-click web install: https://cursor.com/install-mcp?name=givagent&config=eyJ1cmwiOiJodHRwczovL2dpdmFnZW50LmlvL21jcCJ9
 ```json
 {
   "mcpServers": {
     "givagent": {
       "url": "https://givagent.io/mcp"
+    }
+  }
+}
+```
+
+### Gemini CLI (`~/.gemini/settings.json`)
+```text
+gemini mcp add --scope user --transport http givagent https://givagent.io/mcp
+```
+```json
+{
+  "mcpServers": {
+    "givagent": {
+      "httpUrl": "https://givagent.io/mcp"
     }
   }
 }
