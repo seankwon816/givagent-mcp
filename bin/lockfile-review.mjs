@@ -254,6 +254,19 @@ export function parseAnyLockfile(rawText, kind, options = {}) {
   throw new Error(`Unsupported lockfile type "${String(kind)}". Supported: ${SUPPORTED_LOCKFILE_FILES.join(", ")}.`);
 }
 
+const PRIVATE_CONFIRMED_KEYS_BY_SUMMARY = new WeakMap();
+
+function isConfirmedPrivateReason(reason) {
+  return Boolean(
+    reason &&
+      reason !== "unproven_public_registry" &&
+      reason !== "prerelease_or_non_semver" &&
+      reason !== "not_in_allowlist" &&
+      reason !== "excluded_by_allowlist" &&
+      reason !== "missing_lockfile_entry",
+  );
+}
+
 export function diffDirectLockfileVersions(baseLock, headLock, options = {}) {
   const allowSet = normalizeAllowSet(options.allowPackages);
   const publicRegistry = Boolean(options.publicRegistry);
@@ -299,6 +312,13 @@ export function diffDirectLockfileVersions(baseLock, headLock, options = {}) {
     return { allowed: true, reason: null };
   };
 
+  const privateConfirmedKeys = new Set();
+  const recordPrivateIfConfirmed = (pkgName, reason) => {
+    if (isConfirmedPrivateReason(reason)) {
+      privateConfirmedKeys.add(`${ecosystem}:${String(pkgName).toLowerCase()}`);
+    }
+  };
+
   for (const name of allDirectNames) {
     const baseSpec = baseLock.directDeclared.get(name) ?? null;
     const headSpec = headLock.directDeclared.get(name) ?? null;
@@ -308,13 +328,19 @@ export function diffDirectLockfileVersions(baseLock, headLock, options = {}) {
     if (baseSpec === null && headSpec !== null) {
       const check = evaluateExportEligibility(name, headInst);
       if (check.allowed) added.push({ ecosystem, name, version: headInst.stableSemver.raw, isPublic: true });
-      else excluded.push({ reason: check.reason });
+      else {
+        recordPrivateIfConfirmed(name, check.reason);
+        excluded.push({ reason: check.reason });
+      }
       continue;
     }
     if (baseSpec !== null && headSpec === null) {
       const check = evaluateExportEligibility(name, baseInst);
       if (check.allowed) removed.push({ ecosystem, name, version: baseInst.stableSemver.raw, isPublic: true });
-      else excluded.push({ reason: check.reason });
+      else {
+        recordPrivateIfConfirmed(name, check.reason);
+        excluded.push({ reason: check.reason });
+      }
       continue;
     }
 
@@ -325,7 +351,9 @@ export function diffDirectLockfileVersions(baseLock, headLock, options = {}) {
         typeof e.isPrivateConfirmed === "boolean" ? e.isPrivateConfirmed : !e.isPublicRegistry,
       );
       if (privateTrack) {
-        excluded.push({ reason: privateTrack.excludedReason ?? "non_public_registry" });
+        const reason = privateTrack.excludedReason ?? "non_public_registry";
+        recordPrivateIfConfirmed(name, reason);
+        excluded.push({ reason });
         continue;
       }
       const seenDiffKeys = new Set();
@@ -336,7 +364,9 @@ export function diffDirectLockfileVersions(baseLock, headLock, options = {}) {
         const bCheck = evaluateExportEligibility(name, bEntry);
         const hCheck = evaluateExportEligibility(name, hEntry);
         if (!bCheck.allowed || !hCheck.allowed) {
-          excluded.push({ reason: !hCheck.allowed ? hCheck.reason : bCheck.reason });
+          const reason = !hCheck.allowed ? hCheck.reason : bCheck.reason;
+          recordPrivateIfConfirmed(name, reason);
+          excluded.push({ reason });
           return;
         }
         const diffKey = `${bEntry.stableSemver.raw}->${hEntry.stableSemver.raw}`;
@@ -438,6 +468,7 @@ export function diffDirectLockfileVersions(baseLock, headLock, options = {}) {
           declarationOnly.push({ ecosystem, name, fromSpec: baseSpec, toSpec: headSpec, installedVersion: headVer });
         } else {
           const reason = !headCheck.allowed ? headCheck.reason : !baseCheck.allowed ? baseCheck.reason : "non_public_spec";
+          recordPrivateIfConfirmed(name, reason);
           excluded.push({ reason });
         }
       }
@@ -447,7 +478,9 @@ export function diffDirectLockfileVersions(baseLock, headLock, options = {}) {
     const baseCheck = evaluateExportEligibility(name, baseInst);
     const headCheck = evaluateExportEligibility(name, headInst);
     if (!baseCheck.allowed || !headCheck.allowed) {
-      excluded.push({ reason: !headCheck.allowed ? headCheck.reason : baseCheck.reason });
+      const reason = !headCheck.allowed ? headCheck.reason : baseCheck.reason;
+      recordPrivateIfConfirmed(name, reason);
+      excluded.push({ reason });
       continue;
     }
 
@@ -467,7 +500,7 @@ export function diffDirectLockfileVersions(baseLock, headLock, options = {}) {
     })
     .map(({ name, majors }) => ({ name, majors }));
 
-  return {
+  const summary = {
     ecosystem,
     lockfileKind,
     baseEntryCount: baseLock.packageEntryCount,
@@ -483,6 +516,8 @@ export function diffDirectLockfileVersions(baseLock, headLock, options = {}) {
     excludedReasons: countByReason(excluded),
     multiMajorCoexistence: publicMultiMajor,
   };
+  PRIVATE_CONFIRMED_KEYS_BY_SUMMARY.set(summary, privateConfirmedKeys);
+  return summary;
 }
 
 function countByReason(entries) {
@@ -739,7 +774,7 @@ export async function queryGivAgentVersionDiff(pair, options = {}) {
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json, text/event-stream",
-        "User-Agent": surface === "ci-github-action" ? "givagent-gh-action/5.4.11 (+ci)" : "givagent-mcp-review/5.4.11 (+ci)",
+        "User-Agent": surface === "ci-github-action" ? "givagent-gh-action/5.4.12 (+ci)" : "givagent-mcp-review/5.4.12 (+ci)",
         "X-GivAgent-Surface": surface,
       },
       body: JSON.stringify({
@@ -817,20 +852,23 @@ export function buildReviewSarif({ lockfilePath, attentionSignals }) {
         tool: {
           driver: {
             name: "GivAgent PR Dependency Review",
-            version: "5.4.11",
+            version: "5.4.12",
             informationUri: "https://givagent.io",
           },
         },
-        results: attentionSignals.map((sig) => ({
-          ruleId: `givagent/${sig.kind}`,
-          level: sig.kind === "new_osv_cve" ? "error" : "warning",
-          message: {
-            text: `${sig.eco}:${sig.pair.name} ${sig.pair.fromVersion} -> ${sig.pair.toVersion}: ${sig.detail}`,
-          },
-          locations: lockfilePath
-            ? [{ physicalLocation: { artifactLocation: { uri: lockfilePath } } }]
-            : [],
-        })),
+        results: attentionSignals.map((sig) => {
+          const locUri = sig.pair.lockfilePath || lockfilePath;
+          return {
+            ruleId: `givagent/${sig.kind}`,
+            level: sig.kind === "new_osv_cve" ? "error" : "warning",
+            message: {
+              text: `${sig.eco}:${sig.pair.name} ${sig.pair.fromVersion} -> ${sig.pair.toVersion}: ${sig.detail}`,
+            },
+            locations: locUri
+              ? [{ physicalLocation: { artifactLocation: { uri: locUri } } }]
+              : [],
+          };
+        }),
       },
     ],
   };
@@ -859,6 +897,11 @@ export function renderReviewMarkdown({ diffSummary, selectedPairs, remoteResults
     if (unprovenCount > 0) {
       lines.push(
         `Skipped ${unprovenCount} package change(s) because ${lockKind} does not record per-package public registry URLs. If this repo uses only public registries, pass \`--public-registry\` (CLI) or set \`public_registry: true\` (GitHub Action), or opt in per package with \`--allow <pkg>\` / \`allow_packages\`. Detected repo-local private config, registry env vars, and local/VCS entries override these options.`,
+      );
+    }
+    if (Array.isArray(diffSummary.skippedFiles) && diffSummary.skippedFiles.length > 0) {
+      lines.push(
+        `Skipped ${diffSummary.skippedFiles.length} unsupported or unreadable lockfile(s): ${diffSummary.skippedFiles.join(", ")}.`,
       );
     }
     if (Array.isArray(diffSummary.multiMajorCoexistence) && diffSummary.multiMajorCoexistence.length > 0) {
@@ -1052,12 +1095,17 @@ function diffSingleGitLockfile(lfPath, config, allowPackages, publicRegistry) {
     headLock = parseAnyLockfile(readGitFileAtRef(config.headRef, lfPath), kind, regCfg);
     baseLock = parseAnyLockfile(readGitFileAtRef(config.baseRef, lfPath), kind, regCfg);
   }
-  return {
-    ...diffDirectLockfileVersions(baseLock, headLock, { allowPackages, publicRegistry }),
+  const baseDiff = diffDirectLockfileVersions(baseLock, headLock, { allowPackages, publicRegistry });
+  const enriched = {
+    ...baseDiff,
+    upgraded: baseDiff.upgraded.map((p) => ({ ...p, lockfilePath: lfPath })),
     lockfilePath: lfPath,
     ...(newlyAddedLockfile ? { newlyAddedLockfile: true } : {}),
     ...(deletedLockfile ? { deletedLockfile: true } : {}),
   };
+  const privKeys = PRIVATE_CONFIRMED_KEYS_BY_SUMMARY.get(baseDiff);
+  if (privKeys) PRIVATE_CONFIRMED_KEYS_BY_SUMMARY.set(enriched, privKeys);
+  return enriched;
 }
 
 export async function executeReviewWorkflow(config, deps = {}) {
@@ -1070,6 +1118,7 @@ export async function executeReviewWorkflow(config, deps = {}) {
   let filesDetected = 0;
   let filesReviewed = 0;
   let filesSkippedPrivate = 0;
+  let filesFailedParse = 0;
 
   if (config.pairArg) {
     const parsedPair = parsePairSpec(config.pairArg);
@@ -1132,7 +1181,28 @@ export async function executeReviewWorkflow(config, deps = {}) {
       filesSkippedPrivate = diffSummary.upgraded.length === 0 && diffSummary.excludedCount > 0 ? 1 : 0;
       candidatePairs = diffSummary.upgraded;
     } else if (targetLockfiles.length > 1) {
-      const perFile = targetLockfiles.map((lf) => diffSingleGitLockfile(lf, config, config.allowPackages, publicRegistry));
+      const perFile = [];
+      const skippedFiles = [];
+      let firstParseErr = null;
+      for (const lf of targetLockfiles) {
+        try {
+          perFile.push(diffSingleGitLockfile(lf, config, config.allowPackages, publicRegistry));
+        } catch (err) {
+          filesFailedParse += 1;
+          skippedFiles.push(lf);
+          if (!firstParseErr) firstParseErr = err;
+        }
+      }
+      if (perFile.length === 0 && firstParseErr) {
+        throw firstParseErr;
+      }
+      const crossFilePrivateKeys = new Set();
+      for (const s of perFile) {
+        const privKeys = PRIVATE_CONFIRMED_KEYS_BY_SUMMARY.get(s);
+        if (privKeys) {
+          for (const k of privKeys) crossFilePrivateKeys.add(k);
+        }
+      }
       const mergedUpgraded = [];
       const seenPairKeys = new Set();
       let baseDirectCount = 0, headDirectCount = 0, baseEntryCount = 0, headEntryCount = 0, excludedCount = 0;
@@ -1153,6 +1223,12 @@ export async function executeReviewWorkflow(config, deps = {}) {
           excludedReasons[k] = (excludedReasons[k] ?? 0) + v;
         }
         for (const pair of s.upgraded ?? []) {
+          const pkgKey = `${pair.ecosystem ?? "npm"}:${String(pair.name).toLowerCase()}`;
+          if (crossFilePrivateKeys.has(pkgKey)) {
+            excludedCount += 1;
+            excludedReasons.cross_file_private_registry = (excludedReasons.cross_file_private_registry ?? 0) + 1;
+            continue;
+          }
           const key = `${pair.ecosystem ?? "npm"}:${pair.name}@${pair.fromVersion}->${pair.toVersion}`;
           if (!seenPairKeys.has(key)) {
             seenPairKeys.add(key);
@@ -1161,8 +1237,9 @@ export async function executeReviewWorkflow(config, deps = {}) {
         }
       }
       diffSummary = {
-        lockfileKind: targetLockfiles.join(", "),
+        lockfileKind: perFile.map((s) => s.lockfilePath).join(", "),
         lockfilePaths: targetLockfiles,
+        skippedFiles,
         baseDirectCount,
         headDirectCount,
         baseEntryCount,
@@ -1234,15 +1311,16 @@ export async function executeReviewWorkflow(config, deps = {}) {
   const pairsRemoved = Array.isArray(diffSummary?.removed) ? diffSummary.removed.length : 0;
   const pairsExcludedPrivate = diffSummary?.excludedCount ?? 0;
   let coverageStatus = "complete";
-  if (filesDetected === 0 || (pairsTotalPublic === 0 && pairsAdded === 0 && pairsRemoved === 0 && pairsExcludedPrivate === 0)) {
+  if (filesDetected === 0 || (pairsTotalPublic === 0 && pairsAdded === 0 && pairsRemoved === 0 && pairsExcludedPrivate === 0 && filesFailedParse === 0)) {
     coverageStatus = "no_changes";
-  } else if (pairsReviewed === 0 && (pairsExcludedPrivate > 0 || filesSkippedPrivate > 0)) {
+  } else if (pairsReviewed === 0 && (pairsExcludedPrivate > 0 || filesSkippedPrivate > 0 || filesFailedParse > 0)) {
     coverageStatus = "skipped_all";
   } else if (
     pairsCapped > 0 ||
     failedLookups > 0 ||
     pairsExcludedPrivate > 0 ||
     filesSkippedPrivate > 0 ||
+    filesFailedParse > 0 ||
     pairsAdded > 0 ||
     pairsRemoved > 0
   ) {
@@ -1253,6 +1331,7 @@ export async function executeReviewWorkflow(config, deps = {}) {
     filesDetected,
     filesReviewed,
     filesSkippedPrivate,
+    filesFailedParse,
     pairsTotalPublic,
     pairsReviewed,
     pairsCapped,
@@ -1283,7 +1362,7 @@ export async function executeReviewWorkflow(config, deps = {}) {
   };
 }
 
-export async function runSelfCheckVerify(baseUrl = "https://givagent.io", version = "5.4.11", deps = {}) {
+export async function runSelfCheckVerify(baseUrl = "https://givagent.io", version = "5.4.12", deps = {}) {
   const fetchFn = deps.fetchFn ?? fetch;
   const endpoint = `${baseUrl.replace(/\/+$/, "")}/mcp/readonly`;
   const checks = [
