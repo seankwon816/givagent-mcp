@@ -3,7 +3,7 @@ name: Publish givagent-mcp to npm
 on:
   push:
     tags:
-      - "v*"
+      - "v*.*.*"
   workflow_dispatch:
 
 permissions:
@@ -31,6 +31,13 @@ jobs:
           node --check bin/givagent-mcp.mjs
           node bin/givagent-mcp.mjs --version
           node bin/givagent-mcp.mjs --client json >/dev/null
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            PKG_VER="v$(node -p "require('./package.json').version")"
+            if [ "${{ github.ref_name }}" != "$PKG_VER" ]; then
+              echo "Tag ${{ github.ref_name }} does not match package.json version $PKG_VER" >&2
+              exit 1
+            fi
+          fi
           npm pack --dry-run
 
       - name: Publish with OIDC provenance
