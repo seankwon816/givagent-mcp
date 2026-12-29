@@ -774,7 +774,7 @@ export async function queryGivAgentVersionDiff(pair, options = {}) {
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json, text/event-stream",
-        "User-Agent": surface === "ci-github-action" ? "givagent-gh-action/5.4.12 (+ci)" : "givagent-mcp-review/5.4.12 (+ci)",
+        "User-Agent": surface === "ci-github-action" ? "givagent-gh-action/5.4.13 (+ci)" : "givagent-mcp-review/5.4.13 (+ci)",
         "X-GivAgent-Surface": surface,
       },
       body: JSON.stringify({
@@ -797,14 +797,45 @@ export async function queryGivAgentVersionDiff(pair, options = {}) {
   if (!res.ok) {
     return { ok: false, upstreamError: res.status >= 500 || res.status === 429, error: `HTTP ${res.status} from ${endpoint}` };
   }
-  const raw = await res.text();
-  const dataLine = raw.split("\n").find((l) => l.startsWith("data:"));
-  const payload = JSON.parse(dataLine ? dataLine.slice(5) : raw);
-  const result = payload?.result ?? {};
+  let raw;
+  let payload;
+  try {
+    raw = await res.text();
+    const dataLine = raw.split("\n").find((l) => l.startsWith("data:"));
+    payload = JSON.parse(dataLine ? dataLine.slice(5) : raw);
+  } catch (err) {
+    return {
+      ok: false,
+      upstreamError: true,
+      error: `Malformed JSON response from ${endpoint}: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  const result = payload && typeof payload === "object" ? payload.result : null;
+  if (!result || typeof result !== "object") {
+    return { ok: false, upstreamError: true, error: `Missing MCP result payload from ${endpoint}` };
+  }
   const text = result?.content?.[0]?.text ?? "";
-  const structured = result?.structuredContent ?? {};
-  if (result.isError === true || structured.status !== "ok") {
-    return { ok: false, upstreamError: structured.status === "upstream_error", error: structured.reason ?? (text || "Version diff failed"), structured };
+  const structured = result?.structuredContent && typeof result.structuredContent === "object" ? result.structuredContent : null;
+  if (result.isError === true || !structured || structured.status !== "ok") {
+    return {
+      ok: false,
+      upstreamError: !structured || structured.status === "upstream_error",
+      error: structured?.reason ?? (text || "Version diff failed"),
+      structured: structured ?? {},
+    };
+  }
+  if (
+    structured.mode !== "version_diff" ||
+    typeof structured.package !== "string" ||
+    typeof structured.from_version !== "string" ||
+    typeof structured.to_version !== "string"
+  ) {
+    return {
+      ok: false,
+      upstreamError: true,
+      error: `Incomplete version diff response from ${endpoint}`,
+      structured,
+    };
   }
   return { ok: true, text, structured };
 }
@@ -852,7 +883,7 @@ export function buildReviewSarif({ lockfilePath, attentionSignals }) {
         tool: {
           driver: {
             name: "GivAgent PR Dependency Review",
-            version: "5.4.12",
+            version: "5.4.13",
             informationUri: "https://givagent.io",
           },
         },
@@ -1362,7 +1393,7 @@ export async function executeReviewWorkflow(config, deps = {}) {
   };
 }
 
-export async function runSelfCheckVerify(baseUrl = "https://givagent.io", version = "5.4.12", deps = {}) {
+export async function runSelfCheckVerify(baseUrl = "https://givagent.io", version = "5.4.13", deps = {}) {
   const fetchFn = deps.fetchFn ?? fetch;
   const endpoint = `${baseUrl.replace(/\/+$/, "")}/mcp/readonly`;
   const checks = [
