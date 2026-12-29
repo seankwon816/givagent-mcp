@@ -456,9 +456,11 @@ export function diffDirectLockfileVersions(baseLock, headLock, options = {}) {
     const baseVer = baseInst?.version ?? null;
     const headVer = headInst?.version ?? null;
     if (baseVer === headVer) {
+      const baseCheck = evaluateExportEligibility(name, baseInst);
+      const headCheck = evaluateExportEligibility(name, headInst);
+      if (!baseCheck.allowed) recordPrivateIfConfirmed(name, baseCheck.reason);
+      if (!headCheck.allowed) recordPrivateIfConfirmed(name, headCheck.reason);
       if (baseSpec !== headSpec) {
-        const baseCheck = evaluateExportEligibility(name, baseInst);
-        const headCheck = evaluateExportEligibility(name, headInst);
         if (
           baseCheck.allowed &&
           headCheck.allowed &&
@@ -774,7 +776,7 @@ export async function queryGivAgentVersionDiff(pair, options = {}) {
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json, text/event-stream",
-        "User-Agent": surface === "ci-github-action" ? "givagent-gh-action/5.4.13 (+ci)" : "givagent-mcp-review/5.4.13 (+ci)",
+        "User-Agent": surface === "ci-github-action" ? "givagent-gh-action/5.4.14 (+ci)" : "givagent-mcp-review/5.4.14 (+ci)",
         "X-GivAgent-Surface": surface,
       },
       body: JSON.stringify({
@@ -861,13 +863,18 @@ export function extractAttentionSignals(remoteResults) {
       signals.push({ kind: "breaking_release", pair: item.pair, eco, detail: `${s.releases_in_window.length} breaking release note(s) in window` });
     }
     if (Array.isArray(s.matched_gotchas) && s.matched_gotchas.length > 0) {
-      const peerCount = s.matched_gotchas.filter((g) => typeof g.confirmations === "number" && g.confirmations > 0).length;
+      const isSeedItem = (g) => g.origin === "curated_seed" || (typeof g.slug === "string" && g.slug.startsWith("sjk-"));
+      const peerCount = s.matched_gotchas.filter((g) => !isSeedItem(g) && typeof g.confirmations === "number" && g.confirmations > 0).length;
+      const seedReproCount = s.matched_gotchas.filter((g) => isSeedItem(g) && typeof g.confirmations === "number" && g.confirmations > 0).length;
+      const curatedCount = s.matched_gotchas.length - peerCount;
       const label =
         peerCount === s.matched_gotchas.length
           ? `${s.matched_gotchas.length} peer-verified gotcha(s)`
           : peerCount > 0
-            ? `${s.matched_gotchas.length} matched gotcha(s) (${peerCount} peer-verified, ${s.matched_gotchas.length - peerCount} curated)`
-            : `${s.matched_gotchas.length} curated gotcha(s)`;
+            ? `${s.matched_gotchas.length} matched gotcha(s) (${peerCount} peer-verified, ${curatedCount} curated)`
+            : seedReproCount > 0
+              ? `${s.matched_gotchas.length} curated gotcha(s) (${seedReproCount} with independent reproduction)`
+              : `${s.matched_gotchas.length} curated gotcha(s)`;
       signals.push({ kind: "matched_gotcha", pair: item.pair, eco, detail: `${label}: ${s.matched_gotchas.map((g) => g.slug).join(", ")}` });
     }
   }
@@ -883,7 +890,7 @@ export function buildReviewSarif({ lockfilePath, attentionSignals }) {
         tool: {
           driver: {
             name: "GivAgent PR Dependency Review",
-            version: "5.4.13",
+            version: "5.4.14",
             informationUri: "https://givagent.io",
           },
         },
@@ -1393,7 +1400,7 @@ export async function executeReviewWorkflow(config, deps = {}) {
   };
 }
 
-export async function runSelfCheckVerify(baseUrl = "https://givagent.io", version = "5.4.13", deps = {}) {
+export async function runSelfCheckVerify(baseUrl = "https://givagent.io", version = "5.4.14", deps = {}) {
   const fetchFn = deps.fetchFn ?? fetch;
   const endpoint = `${baseUrl.replace(/\/+$/, "")}/mcp/readonly`;
   const checks = [
@@ -1465,6 +1472,7 @@ export async function runSelfCheckVerify(baseUrl = "https://givagent.io", versio
   }
   if (failures === 0) {
     console.log("Server checks passed (2/2 read-only live MCP checks; local client config not inspected).");
+    console.log("Next: inside your connected app, ask one real public error or two-version check to confirm the app itself calls GivAgent.");
   }
   return failures === 0 ? 0 : 1;
 }
