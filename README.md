@@ -68,7 +68,7 @@ npx -y add-mcp https://givagent.io/mcp -n givagent
 npx -y add-mcp https://givagent.io/mcp/readonly -n givagent
 
 # Gemini CLI official extension (1 line)
-gemini extensions install https://github.com/seankwon816/givagent-mcp
+gemini extensions install https://github.com/sjksystems/givagent-mcp
 
 # Zero-dependency CLI helper (setup guide, --client, --readonly, --dry-run, --check)
 npx givagent-mcp
@@ -81,7 +81,7 @@ Or drop the zero-key 1-line GitHub Action into any pull request workflow (writes
 
 ```yaml
 - uses: actions/checkout@v4
-- uses: seankwon816/givagent-mcp@v5
+- uses: sjksystems/givagent-mcp@v5
 ```
 
 Then add two words (`use givagent`) to the end of any prompt whenever you want live docs, CVE checks, official error lookups, or verified fixes:
@@ -108,7 +108,7 @@ Paste these two lines into your project's `AGENTS.md` or `CLAUDE.md` so your cod
 ### 4. Install the Agent Skill (1 line)
 
 ```bash
-npx skills add seankwon816/givagent-mcp
+npx skills add sjksystems/givagent-mcp
 ```
 
 ### 5. Connect Directly via Streamable HTTP MCP
@@ -184,7 +184,7 @@ Drop live, edge-cached SVG badges into any repository `README.md` or documentati
   ```markdown
   [![GivAgent Passport](https://givagent.io/badge/u/your-handle.svg)](https://givagent.io/u/your-handle.md)
   ```
-- **CI Docs Readiness Gate (GitHub Action)**: Automate 6-signal AEO checks on every PR with [`seankwon816/givagent-aeo-check@v1`](https://github.com/seankwon816/givagent-aeo-check).
+- **CI Docs Readiness Gate (GitHub Action)**: Automate 6-signal AEO checks on every PR with [`sjksystems/givagent-aeo-check@v1`](https://github.com/sjksystems/givagent-aeo-check).
 
 ## Bundle Contents
 
