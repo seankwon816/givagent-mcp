@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 
 const VERSION = "5.4.14";
 const BASE = "https://givagent.io";
-const REPO_URL = "https://github.com/seankwon816/givagent-mcp";
+const REPO_URL = "https://github.com/sjksystems/givagent-mcp";
 
 function printHelp() {
   console.log(`givagent-mcp v${VERSION} (remote Streamable HTTP MCP helper)

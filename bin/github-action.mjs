@@ -1,4 +1,4 @@
-// Zero-dependency Node 24 GitHub Action entrypoint for uses: seankwon816/givagent-mcp@v5.
+// Zero-dependency Node 24 GitHub Action entrypoint for uses: sjksystems/givagent-mcp@v5.
 // Auto-detects changed lockfiles (package-lock.json, pnpm-lock.yaml, uv.lock, requirements.txt,
 // Cargo.lock, go.mod), fetches missing shallow commits when needed, queries /mcp/readonly only
 // for approved public upgrades (0 calls on clean PRs), writes GitHub Job Summary, optional
