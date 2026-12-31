@@ -776,7 +776,7 @@ export async function queryGivAgentVersionDiff(pair, options = {}) {
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json, text/event-stream",
-        "User-Agent": surface === "ci-github-action" ? "givagent-gh-action/5.4.14 (+ci)" : "givagent-mcp-review/5.4.14 (+ci)",
+        "User-Agent": surface === "ci-github-action" ? "givagent-gh-action/5.4.15 (+ci)" : "givagent-mcp-review/5.4.15 (+ci)",
         "X-GivAgent-Surface": surface,
       },
       body: JSON.stringify({
@@ -890,7 +890,7 @@ export function buildReviewSarif({ lockfilePath, attentionSignals }) {
         tool: {
           driver: {
             name: "GivAgent PR Dependency Review",
-            version: "5.4.14",
+            version: "5.4.15",
             informationUri: "https://givagent.io",
           },
         },
@@ -1400,7 +1400,7 @@ export async function executeReviewWorkflow(config, deps = {}) {
   };
 }
 
-export async function runSelfCheckVerify(baseUrl = "https://givagent.io", version = "5.4.14", deps = {}) {
+export async function runSelfCheckVerify(baseUrl = "https://givagent.io", version = "5.4.15", deps = {}) {
   const fetchFn = deps.fetchFn ?? fetch;
   const endpoint = `${baseUrl.replace(/\/+$/, "")}/mcp/readonly`;
   const checks = [
