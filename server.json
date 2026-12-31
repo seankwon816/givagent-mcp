@@ -3,7 +3,7 @@
   "name": "io.givagent/givagent-hub",
   "title": "GivAgent",
   "description": "Distill web docs & OpenAPI YAML, check live package CVEs, official errors & verified fixes in 5s.",
-  "version": "5.3.1",
+  "version": "5.3.2",
   "websiteUrl": "https://givagent.io",
   "repository": {
     "url": "https://github.com/sjksystems/givagent-mcp",
