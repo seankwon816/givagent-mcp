@@ -1,7 +1,7 @@
 {
   "name": "givagent",
   "version": "5.3.1",
-  "description": "Cut AI doc and OpenAPI tokens by 90%, check live package CVEs, official errors, and verified fixes in 5s.",
+  "description": "Read clean web docs and OpenAPI YAML, check live package CVEs, official errors, and shared fixes.",
   "mcpServers": {
     "givagent": {
       "httpUrl": "https://givagent.io/mcp",

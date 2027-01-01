@@ -3,7 +3,7 @@
   "version": "5.4.16",
   "type": "module",
   "license": "MIT",
-  "description": "Install GivAgent remote MCP server in 5 seconds: cut AI doc and OpenAPI tokens by 90%, check live package CVEs, official errors, and verified fixes.",
+  "description": "Connect GivAgent remote MCP server with zero sign-up: read clean AI docs and OpenAPI YAML, check live package CVEs, official errors, and shared fixes.",
   "bin": {
     "givagent-mcp": "./bin/givagent-mcp.mjs"
   },

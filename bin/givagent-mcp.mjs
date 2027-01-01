@@ -27,7 +27,7 @@ function printGuide(url, isReadonly) {
   const geminiLine = isReadonly
     ? `Gemini CLI (read-only):  gemini mcp add --scope user --transport http ${name} ${url}`
     : `Gemini CLI:              gemini mcp add --scope user --transport http ${name} ${url} (or: gemini extensions install ${REPO_URL})`;
-  console.log(`GivAgent Remote MCP (free, zero sign-up, 5-second setup)
+  console.log(`GivAgent Remote MCP (free, zero sign-up, one-paste setup)
 Endpoint: ${url}
 
 Universal (24+ clients): npx -y add-mcp ${url} -n ${name}
