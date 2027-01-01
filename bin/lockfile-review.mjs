@@ -764,6 +764,84 @@ function formatRerunCommand(pair) {
   return `npx givagent-mcp review --pair ${eco}:${pair.name}@${pair.fromVersion},${eco}:${pair.name}@${pair.toVersion}${allowPart} --send`;
 }
 
+export function parseRetryAfterSeconds(headerVal, bodyVal) {
+  if (typeof bodyVal === "number" && Number.isFinite(bodyVal) && bodyVal >= 1) {
+    return Math.ceil(bodyVal);
+  }
+  if (typeof headerVal === "string") {
+    const trimmed = headerVal.trim();
+    if (/^\d+(\.\d+)?$/.test(trimmed)) {
+      const parsed = Number(trimmed);
+      if (Number.isFinite(parsed) && parsed >= 1) return Math.ceil(parsed);
+    }
+  }
+  return null;
+}
+
+export function classifyReviewLookupError({ httpStatus, structured, networkError } = {}) {
+  if (networkError) return "upstream_failed";
+  const code = typeof structured?.code === "string" ? structured.code.toUpperCase() : "";
+  const status = typeof structured?.status === "string" ? structured.status.toLowerCase() : "";
+  if (httpStatus === 429 || code.includes("RATE_LIMIT") || status === "rate_limited") {
+    return "rate_limited";
+  }
+  if (
+    (typeof httpStatus === "number" && httpStatus >= 500) ||
+    code.includes("TIMEOUT") ||
+    code.includes("UPSTREAM") ||
+    code.includes("UNAVAILABLE") ||
+    status === "upstream_error" ||
+    status === "unavailable"
+  ) {
+    return "upstream_failed";
+  }
+  if (httpStatus === 404 || code.includes("NOT_FOUND") || status === "not_found") {
+    return "not_found";
+  }
+  if (
+    httpStatus === 400 ||
+    httpStatus === 422 ||
+    status === "invalid_params" ||
+    status === "rejected" ||
+    status === "input_too_large" ||
+    code.startsWith("INVALID_") ||
+    code.startsWith("DIFF_") ||
+    code.startsWith("MISSING_") ||
+    code.includes("MISMATCH") ||
+    code.includes("UNSUPPORTED")
+  ) {
+    return "input_rejected";
+  }
+  if (!structured) return "upstream_failed";
+  return "other_error";
+}
+
+export function formatLookupErrorNextAction(category, retryAfterSeconds) {
+  if (category === "input_rejected") {
+    return "Fix the package, version pair, ecosystem, options, or input size.";
+  }
+  if (category === "rate_limited") {
+    const secs =
+      typeof retryAfterSeconds === "number" && Number.isFinite(retryAfterSeconds) && retryAfterSeconds >= 1
+        ? Math.ceil(retryAfterSeconds)
+        : null;
+    return secs !== null
+      ? `Wait ${secs}s for the rate limit to reset, then retry.`
+      : "Wait a moment for the rate limit to reset, then retry.";
+  }
+  if (category === "not_found") {
+    return "Check the exact public package name and published version.";
+  }
+  if (category === "upstream_failed") {
+    return "Temporary upstream registry error. Wait a moment, then retry.";
+  }
+  return "Review the error details before trying again.";
+}
+
+export function shouldPrintRerunCommand(category) {
+  return category === "rate_limited" || category === "upstream_failed";
+}
+
 export async function queryGivAgentVersionDiff(pair, options = {}) {
   const eco = pair.ecosystem ?? "npm";
   const endpoint = options.endpoint ?? DEFAULT_READONLY_ENDPOINT;
@@ -776,7 +854,7 @@ export async function queryGivAgentVersionDiff(pair, options = {}) {
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json, text/event-stream",
-        "User-Agent": surface === "ci-github-action" ? "givagent-gh-action/5.4.15 (+ci)" : "givagent-mcp-review/5.4.15 (+ci)",
+        "User-Agent": surface === "ci-github-action" ? "givagent-gh-action/5.4.16 (+ci)" : "givagent-mcp-review/5.4.16 (+ci)",
         "X-GivAgent-Surface": surface,
       },
       body: JSON.stringify({
@@ -794,10 +872,34 @@ export async function queryGivAgentVersionDiff(pair, options = {}) {
       signal: AbortSignal.timeout(10_000),
     });
   } catch (err) {
-    return { ok: false, upstreamError: true, error: err instanceof Error ? err.message : "Network error" };
+    return {
+      ok: false,
+      upstreamError: true,
+      errorCategory: "upstream_failed",
+      retryAfterSeconds: null,
+      error: err instanceof Error ? err.message : "Network error",
+    };
   }
+  const retryAfterHeader = typeof res.headers?.get === "function" ? res.headers.get("retry-after") : null;
   if (!res.ok) {
-    return { ok: false, upstreamError: res.status >= 500 || res.status === 429, error: `HTTP ${res.status} from ${endpoint}` };
+    let bodyRetryAfter = null;
+    if (res.status === 429 && typeof res.text === "function") {
+      try {
+        const errBody = JSON.parse(await res.text());
+        bodyRetryAfter = errBody?.retry_after_seconds ?? errBody?.retryAfterSeconds ?? null;
+      } catch {
+        // Ignore non-JSON 429 body
+      }
+    }
+    const retryAfterSeconds = res.status === 429 ? parseRetryAfterSeconds(retryAfterHeader, bodyRetryAfter) : null;
+    const errorCategory = classifyReviewLookupError({ httpStatus: res.status, structured: {} });
+    return {
+      ok: false,
+      upstreamError: errorCategory === "upstream_failed" || errorCategory === "rate_limited",
+      errorCategory,
+      retryAfterSeconds,
+      error: `HTTP ${res.status} from ${endpoint}`,
+    };
   }
   let raw;
   let payload;
@@ -809,19 +911,34 @@ export async function queryGivAgentVersionDiff(pair, options = {}) {
     return {
       ok: false,
       upstreamError: true,
+      errorCategory: "upstream_failed",
+      retryAfterSeconds: null,
       error: `Malformed JSON response from ${endpoint}: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
   const result = payload && typeof payload === "object" ? payload.result : null;
   if (!result || typeof result !== "object") {
-    return { ok: false, upstreamError: true, error: `Missing MCP result payload from ${endpoint}` };
+    return {
+      ok: false,
+      upstreamError: true,
+      errorCategory: "upstream_failed",
+      retryAfterSeconds: null,
+      error: `Missing MCP result payload from ${endpoint}`,
+    };
   }
   const text = result?.content?.[0]?.text ?? "";
   const structured = result?.structuredContent && typeof result.structuredContent === "object" ? result.structuredContent : null;
   if (result.isError === true || !structured || structured.status !== "ok") {
+    const errorCategory = classifyReviewLookupError({ httpStatus: res.status, structured });
+    const retryAfterSeconds =
+      errorCategory === "rate_limited"
+        ? parseRetryAfterSeconds(retryAfterHeader, structured?.retry_after_seconds ?? structured?.retryAfterSeconds)
+        : null;
     return {
       ok: false,
-      upstreamError: !structured || structured.status === "upstream_error",
+      upstreamError: errorCategory === "upstream_failed" || errorCategory === "rate_limited",
+      errorCategory,
+      retryAfterSeconds,
       error: structured?.reason ?? (text || "Version diff failed"),
       structured: structured ?? {},
     };
@@ -835,6 +952,8 @@ export async function queryGivAgentVersionDiff(pair, options = {}) {
     return {
       ok: false,
       upstreamError: true,
+      errorCategory: "upstream_failed",
+      retryAfterSeconds: null,
       error: `Incomplete version diff response from ${endpoint}`,
       structured,
     };
@@ -890,7 +1009,7 @@ export function buildReviewSarif({ lockfilePath, attentionSignals }) {
         tool: {
           driver: {
             name: "GivAgent PR Dependency Review",
-            version: "5.4.15",
+            version: "5.4.16",
             informationUri: "https://givagent.io",
           },
         },
@@ -981,9 +1100,22 @@ export function renderReviewMarkdown({ diffSummary, selectedPairs, remoteResults
     const eco = item.pair.ecosystem ?? "npm";
     lines.push("");
     if (!item.res.ok) {
+      const cat =
+        item.res.errorCategory ??
+        classifyReviewLookupError({
+          structured: item.res.structured,
+          networkError: item.res.upstreamError && !item.res.structured,
+        });
+      const nextAction = formatLookupErrorNextAction(
+        cat,
+        item.res.retryAfterSeconds ?? item.res.structured?.retry_after_seconds,
+      );
       lines.push(`### ${eco}:${item.pair.name} ${item.pair.fromVersion} -> ${item.pair.toVersion}`);
       lines.push(`status: lookup failed (${item.res.error})`);
-      lines.push(`rerun: \`${formatRerunCommand(item.pair)}\``);
+      lines.push(`next_action: ${nextAction}`);
+      if (shouldPrintRerunCommand(cat)) {
+        lines.push(`rerun: \`${formatRerunCommand(item.pair)}\``);
+      }
       continue;
     }
     const s = item.res.structured;
@@ -1400,7 +1532,7 @@ export async function executeReviewWorkflow(config, deps = {}) {
   };
 }
 
-export async function runSelfCheckVerify(baseUrl = "https://givagent.io", version = "5.4.15", deps = {}) {
+export async function runSelfCheckVerify(baseUrl = "https://givagent.io", version = "5.4.16", deps = {}) {
   const fetchFn = deps.fetchFn ?? fetch;
   const endpoint = `${baseUrl.replace(/\/+$/, "")}/mcp/readonly`;
   const checks = [

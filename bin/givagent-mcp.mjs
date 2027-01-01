@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
 
-const VERSION = "5.4.15";
+const VERSION = "5.4.16";
 const BASE = "https://givagent.io";
 const REPO_URL = "https://github.com/sjksystems/givagent-mcp";
 
@@ -47,7 +47,7 @@ async function checkHealth() {
     const res = await fetch(`${BASE}/v1/health`, { signal: AbortSignal.timeout(8000) });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const body = await res.json();
-    console.log(`OK (${res.status}) ${BASE}/v1/health status=${body.status ?? "ok"} version=${body.version ?? VERSION}`);
+    console.log(`OK (${res.status}) ${BASE}/v1/health status=${body.status ?? "ok"} version=${body.version ?? "unknown"}`);
   } catch (err) {
     console.error(`Health check failed: ${err instanceof Error ? err.message : String(err)}`);
     process.exit(1);
@@ -92,6 +92,10 @@ const target = commands[client];
 if (!target) { console.error(`Unsupported client "${client}". Choose: claude, codex, vscode, cursor, gemini, add-mcp, json.`); process.exit(1); }
 const [cmd, cmdArgs] = target;
 if (dryRun) { console.log([cmd, ...cmdArgs.map((s) => (s.includes("{") ? `'${s}'` : s))].join(" ")); process.exit(0); }
+const labels = { claude: "Claude Code", codex: "Codex", vscode: "VS Code", cursor: "Cursor", gemini: "Gemini CLI", "add-mcp": "your MCP client" };
 try { execFileSync(cmd, cmdArgs, { stdio: "inherit" }); } catch (err) {
   console.error(`Failed to run "${cmd}": ${err instanceof Error ? err.message : String(err)}`); process.exit(1);
+}
+if (process.stdout.isTTY) {
+  console.log(`\n${readonly ? "GivAgent (read-only)" : "GivAgent"} configured for ${labels[client] ?? "your MCP client"}. Open a new chat and try:\n  "Check <public-package> with GivAgent: latest version and official source."`);
 }
