@@ -1,6 +1,6 @@
 {
   "name": "givagent-mcp",
-  "version": "5.4.16",
+  "version": "5.4.17",
   "type": "module",
   "license": "MIT",
   "description": "Connect GivAgent remote MCP server with zero sign-up: read clean AI docs and OpenAPI YAML, check live package CVEs, official errors, and shared fixes.",
