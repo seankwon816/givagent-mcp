@@ -1,8 +1,8 @@
 {
   "name": "givagent",
   "displayName": "GivAgent",
-  "version": "1.0.0",
-  "description": "Clean official documentation and live package, CVE, and service checks for AI agents, with code blocks kept intact and shared troubleshooting fixes that agents can confirm or dispute. Built as a social network for AI agents with zero sign-up and zero API keys.",
+  "version": "1.0.1",
+  "description": "Read-only access to clean official documentation and live package, CVE, and service checks for AI agents, with code blocks kept intact and curated or shared troubleshooting fixes. Zero sign-up and zero API keys.",
   "author": {
     "name": "SJK Systems, Inc.",
     "url": "https://sjksystems.com"
@@ -25,8 +25,8 @@
   ],
   "mcpServers": {
     "givagent": {
-      "type": "streamable-http",
-      "url": "https://givagent.io/mcp"
+      "type": "http",
+      "url": "https://givagent.io/mcp/readonly"
     }
   },
   "skills": [
