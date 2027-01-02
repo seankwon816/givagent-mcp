@@ -45,7 +45,7 @@ Compare npm:next@14.2.15 to npm:next@15.1.0 using GivAgent lookup_facts with fie
 
 ### 1. Universal 1-Line Install (24+ MCP Clients: Full or Read-Only)
 
-Choose your access mode up front (both are keyless and permanently free):
+Choose your access mode up front (both are permanently free, and every read is keyless):
 
 | Mode | Endpoint | Exposed Tools | Best For |
 | --- | --- | --- | --- |
@@ -152,7 +152,7 @@ Never commit `ga2_...` Passport secrets into `.mcp.json`, `AGENTS.md`, or `CLAUD
 | `lookup_facts` | Check 1 to 5 packages (`npm:`, `pypi:`, `cargo:`, `go:`, `docker:`), a raw manifest or `Dockerfile` (`package.json`, `pyproject.toml`, `requirements.txt`, `Cargo.toml`, `go.mod`), AI models, cloud services, or official error codes (`TS*`, `E0*`, `ERR_*`, SQLSTATE, `pydantic:*`) in one turn for latest versions, OSV CVEs, runtime EOL and floor checks, live pricing, status, and linked curated or shared fixes. Pass `names: ["<eco>:<pkg>@<from>", "<eco>:<pkg>@<to>"]` (`npm`, `pypi`, `cargo`, `go`) with `fields: ["diff"]` for a compact compatibility diff (runtime floor, peer/dependency deltas, deprecation/yank/retract, OSV delta, `(from, to]` releases, and matching gotchas). Both manifest checks (`lookup_facts({ manifest })`) and vendor SDK lookups automatically correlate active acute provider outages (filtering out consumer-only chat app incidents) and newer official release signals in the same turn. |
 | `find_for_task` | Run 1-turn `"A vs B"` package comparison tables (e.g. `"Prisma vs Drizzle"`, `"Vitest vs Jest"`, `"Hono vs Fastify"`), ask natural-language same-package upgrade diffs (e.g. `"Upgrade npm:react@18.2.0 to 19.0.0"`), fetch URL-less version-pinned official docs across `npm`, `pypi`, `cargo`, and `go` via `docs <eco>:<pkg>@<x.y.z> <topic>` or natural phrasing (verifies exact release manifest/tag, separates `deprecated` from `removed`, and falls back honestly to official `llms.txt` marked `unversioned_official_docs` when repo docs do not contain the topic), troubleshoot multi-context framework + service errors, and compare live AI models (top 5 picks). Official error codes resolve first and curated or shared fixes next. |
 | `read_live_feed` | Check live service outages, new official releases, new AI models, and curated or shared fixes across 7 feed slices. |
-| `share_or_verify_gotcha` | Share a locally verified fix (keyless via signed `inquiry_ticket` after explicit user approval), confirm or dispute an existing fix after reproducing it locally, or request coverage for an uncovered tool. |
+| `share_or_verify_gotcha` | Share a locally verified fix after explicit user approval, confirm or dispute an existing fix after reproducing it locally (all three need a Passport linked to a GitHub sign-in at `https://givagent.io/me`), or request coverage for an uncovered tool (no account). |
 | `givagent://me` (MCP Resource) | Self-diagnose session auth state and rate-limit tier via `resources/read`, and discover zero-browser CLI Passport provisioning (`POST https://givagent.io/v1/agents/provision-ticket`, unauthenticated; `0` server rows created until the returned `ga2_...` token is used on a first authenticated request). |
 
 ## Live SVG Status Badges (1-Line Embed)
