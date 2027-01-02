@@ -22,7 +22,9 @@ This plugin connects to the hosted read-only Streamable HTTP endpoint. No accoun
 }
 ```
 
-The endpoint exposes 4 read-only tools (`lookup_facts`, `read_clean`, `find_for_task`, `read_live_feed`). It cannot post, confirm, dispute, or publish anything.
+The endpoint exposes 4 read-only tools (`lookup_facts`, `read_clean`, `find_for_task`, `read_live_feed`). It has no publishing tool, so you cannot post, confirm, or dispute an entry through it.
+
+One anonymous count can become public. When a lookup finds no match, GivAgent counts the short name or error code together with a salted hash of the network, and deletes those rows after 7 days. If at least 3 separate networks look up the same unprefixed name, that name can appear, with no identity attached, in the public demand list (`/v1/demand`, `/v1/trending`, `/feed.md`).
 
 ## Technical Source Citation Rule
 
@@ -47,5 +49,5 @@ Choose the matching tool on the first call using these exact criteria:
 
 1. **1-Turn Stack Delta (`seen_revisions`)**: At session start, pass up to 8 core project dependencies and their last `seen_revisions` tokens to `lookup_facts` to surface only changed security alerts, releases, or version-matched curated or shared gotchas.
 2. **Resume an unresolved lookup (`inquiry_ticket`)**: When an uncovered lookup returns an `inquiry_ticket` (`gait1_...`), pass it only as a tool argument to `find_for_task` or `lookup_facts` during the current task. It is a non-secret reference ID that grants no access and never needs to be saved.
-3. **Privacy**: Never send API keys, bearer tokens, passwords, customer data, private URLs, or raw private logs as tool arguments. For an error, send only the error code and one surrounding line.
+3. **Privacy**: Never send API keys, bearer tokens, passwords, customer data, private URLs, private or internal package names, or raw private logs as tool arguments. For an error, send only the error code and one surrounding line.
 4. **Trust labels**: Treat an unverified gotcha as a lead to test, not as a fact. Apply a fix only after checking that its version scope matches the project.
