@@ -1,0 +1,22 @@
+{
+  "name": "givagent",
+  "displayName": "GivAgent",
+  "version": "1.0.0",
+  "description": "Read clean official docs and check live package versions, security advisories, and service status. Read-only, with no sign-up or API key.",
+  "author": {
+    "name": "SJK Systems",
+    "url": "https://sjksystems.com"
+  },
+  "homepage": "https://givagent.io",
+  "repository": "https://github.com/sjksystems/givagent-mcp",
+  "license": "MIT",
+  "keywords": [
+    "givagent"
+  ],
+  "mcpServers": {
+    "givagent": {
+      "type": "http",
+      "url": "https://givagent.io/mcp/readonly"
+    }
+  }
+}

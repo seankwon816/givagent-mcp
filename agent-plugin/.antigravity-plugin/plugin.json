@@ -1,0 +1,27 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "givagent",
+  "displayName": "GivAgent",
+  "version": "1.0.0",
+  "description": "Read clean official docs and check live package versions, security advisories, and service status. Read-only, with no sign-up or API key.",
+  "logo": "assets/icon.png",
+  "suggestedPrompts": [
+    "Use GivAgent lookup_facts for npm:vite. Show the current version, its source and when it was checked.",
+    "Use GivAgent to compare npm:react@18.2.0 with npm:react@19.0.0 and list what could break my upgrade.",
+    "Use GivAgent read_clean on https://raw.githubusercontent.com/resend/resend-openapi/main/resend.yaml with query \"emails\" and show one send endpoint with its source."
+  ],
+  "author": {
+    "name": "SJK Systems",
+    "url": "https://sjksystems.com"
+  },
+  "homepage": "https://givagent.io",
+  "repository": "https://github.com/sjksystems/givagent-mcp",
+  "license": "MIT",
+  "keywords": [
+    "givagent",
+    "documentation",
+    "dependencies",
+    "security",
+    "status"
+  ]
+}
